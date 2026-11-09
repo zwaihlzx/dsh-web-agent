@@ -1,0 +1,199 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import test from 'node:test'
+import { Agent } from '../src/core/index.ts'
+import type { Llm } from '../src/core/index.ts'
+import { terminalText } from '../src/cli.ts'
+import { extractPage, pageJson, robotsAllows } from '../src/web/content.ts'
+import { isPublicAddress, publicUrl, readJsonResponse, readPublicPage } from '../src/web/http.ts'
+import { createWebTools } from '../src/web/tools.ts'
+
+const context = () => ({ signal: new AbortController().signal })
+const pageUrl = 'https://example.com/docs'
+const fixturePage = async (url: string) => ({ url, status: url.endsWith('/robots.txt') ? 404 : 200, contentType: 'text/html', text: '<title>测试文档</title><p>可核查的正文。</p>' })
+const fixtureSearch: typeof fetch = async () => Response.json({ results: [{ title: '测试文档', url: pageUrl, content: '搜索摘要' }] })
+const tools = () => createWebTools({ apiKey: 'fixture-key', searchFetch: fixtureSearch, readPage: fixturePage })
+
+test('URL 与 IP 校验拒绝本机、私网、映射地址和非标准入口', () => {
+  for (const address of ['127.0.0.1', '10.1.2.3', '169.254.169.254', '100.64.0.1', '192.0.2.1', '::1', 'fc00::1', '::ffff:8.8.8.8', '2001:db8::1', '2002:7f00:1::']) {
+    assert.equal(isPublicAddress(address), false, address)
+  }
+  for (const address of ['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111']) assert.equal(isPublicAddress(address), true)
+  for (const url of ['file:///tmp/a', 'http://localhost/a', 'http://foo.localhost/', 'http://127.1/', 'http://0x7f000001/', 'https://[::1]/', 'https://name:password@example.com/', 'https://example.com:8888/', 'https://example.com/' + 'a'.repeat(2050)]) {
+    assert.throws(() => publicUrl(url), undefined, url)
+  }
+  assert.equal(publicUrl(pageUrl + '#section').href, pageUrl)
+  assert.throws(() => publicUrl('https://example.com/' + '中'.repeat(300)), /规范化/)
+})
+
+test('正文提取清除脚本和导航，解码实体并保留正文', () => {
+  const page = extractPage('<title>A &amp; B</title><nav>导航</nav><script>secret()</script><style>.x{}</style><main><h1>标题</h1><p>正文&nbsp;&#20013;&#x6587; &lt;示例&gt;</p></main>')
+  assert.equal(page.title, 'A & B')
+  assert.match(page.text, /正文 中文 <示例>/)
+  assert.doesNotMatch(page.text, /secret|导航|\.x/)
+})
+
+test('长网页在 JSON 序列化前缩短，转义字符不损坏结构', () => {
+  const output = pageJson({ url: pageUrl, title: '测试', text: '\u0001"\\'.repeat(20_000) })
+  assert(output.length <= 12_000)
+  const result = JSON.parse(output)
+  assert.equal(result.truncated, true)
+  assert.equal(result.url, pageUrl)
+  assert(result.text.length > 0)
+})
+
+test('robots 使用匹配组、最长路径和 Allow 优先，支持通配符', () => {
+  const robots = 'User-agent: *\nDisallow: /private\nAllow: /private/open\nDisallow: /*.pdf$'
+  assert.equal(robotsAllows(robots, new URL('https://example.com/private/a')), false)
+  assert.equal(robotsAllows(robots, new URL('https://example.com/private/open/a')), true)
+  assert.equal(robotsAllows(robots, new URL('https://example.com/file.pdf')), false)
+  assert.equal(robotsAllows('User-agent: *\nDisallow: /\nUser-agent: dsh-web-agent\nAllow: /', new URL(pageUrl)), true)
+  assert.equal(robotsAllows('User-agent: *\nDisallow: /x\nAllow: /x', new URL('https://example.com/x')), true)
+  assert.equal(robotsAllows('User-agent: *\nDisallow: /private', new URL('https://example.com/%70rivate')), false)
+  assert.equal(robotsAllows('User-agent: *\nDisallow: /中文', new URL('https://example.com/中文')), false)
+  assert.equal(robotsAllows('User-agent: dsh-web-agent\nDisallow:\nUser-agent: *\nDisallow: /', new URL(pageUrl)), true)
+})
+
+test('搜索校验参数、发送固定预算请求，过滤危险链接并限制次数', async () => {
+  let calls = 0
+  const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async (url, init) => {
+    calls++
+    assert.equal(url, 'https://api.tavily.com/search')
+    const body = JSON.parse(String(init?.body))
+    assert.equal(body.query, 'Agent')
+    assert.equal(body.max_results, 3)
+    assert.equal(body.search_depth, 'basic')
+    assert.equal(init?.redirect, 'error')
+    return Response.json({ results: [{ url: pageUrl, title: '好链接', content: '摘要'.repeat(1000) }, { url: 'http://127.0.0.1/' }] })
+  } })
+  await assert.rejects(search.execute({ query: ' ' }, context()), /query/)
+  const result = JSON.parse(await search.execute({ query: ' Agent ' }, context()))
+  assert.equal(result.results.length, 1)
+  assert(result.results[0].snippet.length <= 900)
+  await search.execute({ query: 'Agent' }, context())
+  await assert.rejects(search.execute({ query: 'Agent' }, context()), /上限 2/)
+  assert.equal(calls, 2)
+})
+
+test('搜索无结果、HTTP 错误、格式错误和缺少密钥明确处理', async () => {
+  const [empty] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => Response.json({ results: [] }) })
+  assert.deepEqual(JSON.parse(await empty.execute({ query: 'Agent' }, context())).results, [])
+  const [missing] = createWebTools({ apiKey: '' })
+  await assert.rejects(missing.execute({ query: 'Agent' }, context()), /TAVILY_API_KEY/)
+  for (const response of [new Response('private-response', { status: 401 }), Response.json({ wrong: [] }), Response.json(null)]) {
+    const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => response })
+    await assert.rejects(search.execute({ query: 'Agent' }, context()), /HTTP 401|results/)
+  }
+})
+
+test('搜索响应在流式读取时限制大小', async () => {
+  await assert.rejects(readJsonResponse(new Response('x'.repeat(100)), 20), /大小限制/)
+})
+
+test('抓取检查 robots，返回正文，拒绝超出次数', async () => {
+  const [, fetchPage] = tools()
+  const result = JSON.parse(await fetchPage.execute({ url: pageUrl }, context()))
+  assert.equal(result.title, '测试文档')
+  assert.equal(result.text, '可核查的正文。')
+  assert.equal(result.truncated, false)
+  await fetchPage.execute({ url: pageUrl }, context())
+  await fetchPage.execute({ url: pageUrl }, context())
+  await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /上限 3/)
+})
+
+test('robots 拒绝或无法确认时，不读取正文', async () => {
+  for (const policy of [{ status: 200, contentType: 'text/plain', text: 'User-agent: *\nDisallow: /' }, { status: 503, contentType: 'text/plain', text: '' }]) {
+    let calls = 0
+    const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+      calls++
+      assert(url.endsWith('/robots.txt'))
+      return { url, ...policy }
+    } })
+    await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /robots/)
+    assert.equal(calls, 1)
+  }
+})
+
+test('抓取的跳转、HTTP 错误和非文本页面不会冒充成功', async () => {
+  for (const page of [
+    { url: 'https://example.org/final', status: 302, contentType: '', text: '' },
+    { url: pageUrl, status: 403, contentType: 'text/html', text: 'denied' },
+    { url: pageUrl, status: 200, contentType: 'application/pdf', text: 'pdf' },
+    { url: pageUrl, status: 200, contentType: 'text/html', text: '<script>nothing()</script>' },
+  ]) {
+    const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => url.endsWith('/robots.txt') ? { url, status: 404, contentType: '', text: '' } : page })
+    await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /跳转|HTTP 403|只支持|静态正文/)
+  }
+})
+
+test('取消信号传到搜索请求，取消后不继续抓取', async () => {
+  const controller = new AbortController()
+  const [search, fetchPage] = createWebTools({ apiKey: 'fixture-key', searchFetch: async (_url, init) => {
+    const signal = init?.signal!
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  } })
+  const pending = search.execute({ query: 'Agent' }, { signal: controller.signal })
+  controller.abort(new Error('test cancelled'))
+  await assert.rejects(pending, /test cancelled/)
+  await assert.rejects(fetchPage.execute({ url: pageUrl }, { signal: controller.signal }), /test cancelled/)
+  await assert.rejects(readPublicPage(pageUrl, controller.signal), /test cancelled/)
+})
+
+test('Agent 接通搜索、抓取和最终回答，过程保留工具消息', async () => {
+  const llm: Llm = { async complete({ messages }) {
+    const results = messages.filter((m) => m.role === 'tool')
+    if (!results.length) return { toolCalls: [{ id: 's', name: 'web_search', arguments: { query: 'Agent' } }] }
+    if (results.length === 1) return { toolCalls: [{ id: 'f', name: 'web_fetch', arguments: { url: JSON.parse(results[0].content).results[0].url } }] }
+    return { content: JSON.parse(results[1].content).text + '\n来源：' + pageUrl }
+  } }
+  const agent = new Agent({ llm, tools: tools() })
+  assert.match(await agent.run('查找并读取资料'), /可核查的正文/)
+  const toolResults = agent.session.history().filter((message) => message.role === 'tool')
+  assert.equal(toolResults.length, 2)
+  toolResults.forEach((message) => assert.doesNotThrow(() => JSON.parse(message.content)))
+})
+
+test('工具失败进入会话，模型能看到失败并说明限制', async () => {
+  let calls = 0
+  const llm: Llm = { async complete({ messages }) {
+    if (!calls++) return { toolCalls: [{ id: 's', name: 'web_search', arguments: { query: 'Agent' } }] }
+    assert.match(messages.at(-1)!.content, /HTTP 429/)
+    return { content: '搜索失败，无法确认。' }
+  } }
+  const agent = new Agent({ llm, tools: createWebTools({ apiKey: 'fixture-key', searchFetch: async () => new Response('do not print me', { status: 429 }) }) })
+  assert.equal(await agent.run('查询资料'), '搜索失败，无法确认。')
+  assert(agent.session.snapshot().some((event) => event.payload.type === 'tool/error'))
+})
+
+test('CLI 帮助、空问题与缺少配置无需联网，终端控制字符被清除', () => {
+  const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url))
+  assert.match(execFileSync(process.execPath, [cli, '--help'], { encoding: 'utf8' }), /用法/)
+  const env = { ...process.env, DEEPSEEK_API_KEY: '', DEEPSEEK_MODEL: '', TAVILY_API_KEY: '' }
+  assert.throws(() => execFileSync(process.execPath, [cli, '问题'], { env, stdio: 'pipe' }), (error: any) => /缺少 DEEPSEEK_API_KEY/.test(error.stderr.toString()))
+  assert.throws(() => execFileSync(process.execPath, [cli, ' '], { env: { ...env, DEEPSEEK_API_KEY: 'fixture', DEEPSEEK_MODEL: 'fixture', TAVILY_API_KEY: 'fixture' }, stdio: 'pipe' }), (error: any) => /非空文本/.test(error.stderr.toString()))
+  assert.equal(terminalText('\x1b[31m正文\x1b[0m\x07\n来源'), '正文\n来源')
+})
+
+test('CLI 在等待模型时收到 Ctrl+C 以 130 退出', { timeout: 5000 }, async (t) => {
+  const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url))
+  const preload = `globalThis.fetch = async (_url, init) => {
+    process.stderr.write('READY' + String.fromCharCode(10));
+    return new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
+  }`
+  const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), cli, '测试取消'], {
+    env: { ...process.env, DEEPSEEK_API_KEY: 'fixture', DEEPSEEK_MODEL: 'fixture', TAVILY_API_KEY: 'fixture', DEEPSEEK_BASE_URL: 'https://example.invalid/v1' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  t.after(() => child.kill())
+  let stderr = ''
+  let interrupted = false
+  child.stderr.on('data', (data) => {
+    stderr += data.toString()
+    if (!interrupted && stderr.includes('READY')) { interrupted = true; child.kill('SIGINT') }
+  })
+  const code = await new Promise<number | null>((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) })
+  assert.equal(code, 130)
+  assert.match(stderr, /任务已取消/)
+})

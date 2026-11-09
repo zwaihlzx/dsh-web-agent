@@ -1,0 +1,128 @@
+import { lookup } from 'node:dns/promises'
+import { addAbortListener } from 'node:events'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
+import { BlockList, isIP } from 'node:net'
+
+const blocked = new BlockList()
+for (const [ip, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24],
+  ['224.0.0.0', 4], ['240.0.0.0', 4],
+] as const) blocked.addSubnet(ip, bits, 'ipv4')
+for (const [ip, bits] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20]] as const) {
+  blocked.addSubnet(ip, bits, 'ipv6')
+}
+const globalV6 = new BlockList()
+globalV6.addSubnet('2000::', 3, 'ipv6')
+
+export function isPublicAddress(address: string): boolean {
+  const family = isIP(address)
+  if (family === 4) return !blocked.check(address, 'ipv4')
+  return family === 6 && globalV6.check(address, 'ipv6') && !blocked.check(address, 'ipv6')
+}
+
+export function publicUrl(value: unknown): URL {
+  if (typeof value !== 'string' || value.length > 2048) throw new Error('URL 必须是长度不超过 2048 的字符串')
+  const url = new URL(value)
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port) {
+    throw new Error('只允许不带凭据的 http/https 标准端口 URL')
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, '')
+  if (hostname === 'localhost' || hostname.endsWith('.localhost') || (isIP(hostname) && !isPublicAddress(hostname))) {
+    throw new Error('禁止抓取本机、内网或保留地址')
+  }
+  url.hash = ''
+  if (url.href.length > 2048) throw new Error('规范化后的 URL 超过 2048 字符')
+  return url
+}
+
+export interface PageResponse {
+  url: string
+  status: number
+  contentType: string
+  text: string
+}
+
+export async function readPublicPage(value: string, signal: AbortSignal): Promise<PageResponse> {
+  const url = publicUrl(value)
+  signal.throwIfAborted()
+  const hostname = url.hostname.replace(/^\[|\]$/g, '')
+  let listener: ReturnType<typeof addAbortListener> | undefined
+  const aborted = new Promise<never>((_resolve, reject) => {
+    listener = addAbortListener(signal, () => reject(signal.reason))
+  })
+  let addresses
+  try { addresses = await Promise.race([lookup(hostname, { all: true }), aborted]) }
+  finally { listener?.[Symbol.dispose]() }
+  signal.throwIfAborted()
+  if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
+    throw new Error('DNS 解析包含非公网地址，已拒绝请求')
+  }
+  const address = addresses.find((item) => item.family === 4) ?? addresses[0]
+  const response = await new Promise<PageResponse & { location?: string }>((resolve, reject) => {
+    // Pin the validated address so a second DNS lookup cannot redirect the connection to an internal host.
+    const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, {
+      signal,
+      agent: false,
+      autoSelectFamily: false,
+      lookup: (_host, _options, callback) => callback(null, address.address, address.family),
+      headers: { 'User-Agent': 'dsh-web-agent/1.0', Accept: 'text/html,text/plain,application/xhtml+xml', 'Accept-Encoding': 'identity' },
+    }, (incoming) => {
+      const status = incoming.statusCode ?? 0
+      if (status >= 300 && status < 400 && incoming.headers.location) {
+        incoming.destroy()
+        resolve({ url: url.href, status, contentType: '', text: '', location: incoming.headers.location })
+        return
+      }
+      const maxBytes = 1_000_000
+      if (Number(incoming.headers['content-length'] ?? 0) > maxBytes) {
+        incoming.destroy()
+        reject(new Error('网页超过 1 MB 限制'))
+        return
+      }
+      const chunks: Buffer[] = []
+      let size = 0
+      incoming.on('error', reject)
+      incoming.on('data', (chunk: Buffer) => {
+        size += chunk.length
+        if (size > maxBytes) {
+          incoming.destroy(new Error('网页超过 1 MB 限制'))
+          return
+        }
+        chunks.push(chunk)
+      })
+      incoming.on('end', () => {
+        const contentType = incoming.headers['content-type'] ?? ''
+        try {
+          const charset = /charset\s*=\s*["']?([^;\s"']+)/i.exec(contentType)?.[1] ?? 'utf-8'
+          resolve({ url: url.href, status, contentType, text: new TextDecoder(charset).decode(Buffer.concat(chunks)) })
+        } catch { reject(new Error('网页字符编码不受支持')) }
+      })
+    })
+    request.on('error', reject)
+    request.end()
+  })
+  if (!response.location) return response
+  // Return the target without visiting it; web_fetch must check its robots policy first.
+  return { ...response, url: publicUrl(new URL(response.location, url).href).href }
+}
+
+export async function readJsonResponse(response: Response, maxBytes = 1_000_000): Promise<unknown> {
+  if (!response.ok) throw new Error(`搜索请求失败：HTTP ${response.status}`)
+  if (!response.body) throw new Error('搜索返回空响应')
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.length
+      if (size > maxBytes) throw new Error('搜索响应超过大小限制')
+      chunks.push(value)
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } finally { await reader.cancel() }
+}
