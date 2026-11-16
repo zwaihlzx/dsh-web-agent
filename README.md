@@ -1,6 +1,6 @@
 # dsh 网页工具与命令行 Agent
 
-在“实验三：dsh 最小 core”上接入网页搜索、网页正文读取和单任务 CLI。沿用 TypeScript 的 Agent、Agent Loop、Session、LLM 和工具接口，不引入第三方依赖。
+在“实验三：dsh 最小 core”上接入网页搜索、网页正文读取和多轮聊天 CLI。沿用 TypeScript 的 Agent、Agent Loop、Session、LLM 和工具接口，运行时不引入第三方依赖。
 
 老师截图明确提及的是简化 core、设计 web search / web fetch 和 CLI；本项目用网页问答演示这些模块协作。截图没有给出完整提交规范，本目录不代表已满足尚未公布的报告、视频或接口要求。
 
@@ -14,6 +14,7 @@
 npm run demo
 npm test
 npm start -- --help
+npm run chat -- --help
 ```
 
 `demo` 使用明确标记的固定模型、搜索和网页样例，展示 `web_search → web_fetch → 回答`。测试不调用付费 API；其中两个原 core 测试会监听临时本机 HTTP 端口。
@@ -33,6 +34,18 @@ npm start -- "搜索 Node.js 官方关于 AbortSignal.timeout 的文档，读取
 也可以 `npm start` 后在终端输入一个问题。每次启动只处理一个任务，`Ctrl+C` 取消。工具过程输出到 stderr，最终答案输出到 stdout。程序不会修改 Codex 配置，不会自动复制旧项目密钥。
 
 联网运行会使用搜索和模型 API 额度；没有自动重试。密钥保存在自己的环境或 `.env`，不要放进代码、截图或提交记录。
+
+## 代码风格
+
+TypeScript 风格对齐 [DeepSeek Harness 的官方风格规则](https://github.com/deepseek-ai/deepseek-harness/blob/master/.oxlintrc.json)（2026-11-16 核对），使用同款 Oxlint 与 Stylistic 插件。规则覆盖 `src`、`tests` 和 `examples`：两空格缩进、单引号、无语句分号、多行尾逗号、对象花括号内空格、LF 换行与文件末尾换行；单参数箭头函数只在块状函数体或类型标注需要时保留括号。代码行上限为 140，URL、字符串和模板字符串按官方规则豁免。
+
+```bash
+npm ci --legacy-peer-deps  # 仅开发检查需要，省略未使用的 ESLint/Vite peer 工具链
+npm run lint    # 检查风格
+npm run lint:fix
+```
+
+`.editorconfig` 提供编辑器基础设置，`.oxlintrc.json` 保存官方风格规则的适用子集；只添加开发依赖，运行和测试仍不需要安装依赖。保留当前命名、模块边界和 Node.js 直接运行 `.ts` 的方式。
 
 ## 工作流程
 
@@ -55,6 +68,7 @@ web_fetch(url)    → 来源地址、标题、静态正文、截断标记
 | --- | --- |
 | `src/cli.ts` | 单次任务入口、配置检查、简要进度和取消 |
 | `src/web/tools.ts` | 搜索和抓取两个工具、参数检查与调用预算 |
+| `src/web/plugin.ts` | 把搜索和抓取注册为 `web` 插件 |
 | `src/web/http.ts` | 公网地址校验、固定 DNS 解析地址、流式读取限制 |
 | `src/web/content.ts` | 静态 HTML 提取、robots 规则匹配、完整 JSON 输出 |
 | `src/web/prompt.ts` | 对资料使用、来源和失败说明的要求 |
@@ -62,9 +76,9 @@ web_fetch(url)    → 来源地址、标题、静态正文、截断标记
 | `tests/web.test.ts` | 新增网页工具、闭环和 CLI 测试 |
 | `examples/web-demo.ts` | 无密钥、无网络、无 API 费用的演示 |
 
-原 Agent、Agent Loop、Session 和接口保持原样，已有 5 个 core 测试保留。`npm run demo:core` 仍运行原本地抓取演示。
+保留原 `tools + systemPrompt` 用法及已有 5 个 core 测试。`npm run demo:core` 仍运行原本地抓取演示。
 
-注意：`src/core/tools/fetch-page.ts` 是为原本地课堂演示保留的工具，允许访问本机，不能用于公网抓取场景。新 CLI **只注册** `src/web/tools.ts` 的 `web_search` 与 `web_fetch`。
+注意：`src/core/tools/fetch-page.ts` 是为原本地课堂演示保留的工具，允许访问本机，不能用于公网抓取场景。新 CLI 通过 `src/web/plugin.ts` 的 `web` 插件**只注册** `web_search` 与 `web_fetch`。
 
 ## 边界和限制
 
@@ -77,6 +91,32 @@ web_fetch(url)    → 来源地址、标题、静态正文、截断标记
 - 网页与搜索结果视作不可信资料，提示词要求忽略其中的指令；这不是对提示词注入的完全防护。CLI 不提供文件、命令执行或任意联网凭据工具。
 - 来源由模型在回答中标注，尚未实现引用 URL 的自动核验；不能把“带链接”当作事实正确的证明。
 - 不含数据库、网页界面、部署、批量爬虫、多 Agent 和跨次会话恢复。
+
+## 多轮聊天
+
+```bash
+npm run chat
+```
+
+输入问题后可继续追问。`/exit` 退出；生成中按 Ctrl+C 取消本轮并继续聊天，空闲时按 Ctrl+C 退出；Ctrl+D 结束输入（已输入的问题仍会处理完）。空行忽略，每条问题最多 2000 字符。单轮出错或超过 120 秒会显示错误，再接受下一问。
+
+各轮共用一个 Session，每轮创建并释放新的 Agent 和 web 插件，因此每轮都有搜索 2 次、读取 3 页、模型 8 步的独立预算。取消批量工具调用时，Agent Loop 为未执行的调用追加错误结果，避免下一轮历史缺少工具响应。
+
+历史只保存在本进程内，退出后不保留；暂不做历史压缩，长对话会增加模型输入长度和费用，达到模型上下文限制时请退出重开。
+
+## 本次改动范围
+
+| 模块 | 职责 |
+| --- | --- |
+| `core/scope` | 按 key 隔离、继承、遮蔽与释放注册 |
+| `core/plugins` | apply 注册、逆序卸载、失败回滚 |
+| `core/system-prompt` | 分段提示排序与作用域遮蔽 |
+| `core/agent` | 每轮解析作用域工具与提示、释放插件 |
+| `core/agent-loop` | 执行对话与工具循环，补齐中断时未完成的工具响应 |
+| `web/plugin.ts` | 注册搜索、读取工具与网页提示段 |
+| `cli.ts` / `chat.ts` | 共用配置校验和终端过滤，提供单任务与多轮入口 |
+
+同一作用域内的工具名和提示段名不能重复；父子作用域仍允许同名遮蔽。插件通过 `ctx.registerTool` / `ctx.registerSection` 注册，不暴露可绕过撤销登记的原始作用域。卸载会逆序执行完所有清理；清理有错误时以 `AggregateError` 报告，具体错误保存在其 `errors` 中。初始化失败时会回滚本次注册，已有注册保留。
 
 ## 验证记录与接口依据
 

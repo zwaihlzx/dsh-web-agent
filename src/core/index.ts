@@ -1,12 +1,18 @@
 export { Agent } from './agent/index.ts'
 export { Session } from './session/index.ts'
 export { OpenAICompatibleLlm } from './llm/index.ts'
+export { createScope } from './scope/index.ts'
+export type { Scope, ScopeKey } from './scope/index.ts'
+export { assembleSystemPrompt } from './system-prompt/index.ts'
+export { applyPlugins } from './plugins/index.ts'
+export type { AgentPlugin, PluginContext } from './plugins/index.ts'
 export type {
   AgentTool,
   JsonSchema,
   Llm,
   Message,
   ModelReply,
+  PromptSection,
   SessionEvent,
   ToolCall,
   ToolSpec,

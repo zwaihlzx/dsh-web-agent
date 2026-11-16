@@ -20,12 +20,12 @@ export class Session {
   }
 
   history(): Message[] {
-    return this.events.flatMap((event) =>
+    return this.events.flatMap(event =>
       event.payload.type === 'message' ? [event.payload.message] : [],
     )
   }
 
   snapshot(): readonly SessionEvent[] {
-    return this.events.map((event) => structuredClone(event))
+    return this.events.map(event => structuredClone(event))
   }
 }

@@ -56,6 +56,36 @@ test('robots 使用匹配组、最长路径和 Allow 优先，支持通配符', 
   assert.equal(robotsAllows('User-agent: dsh-web-agent\nDisallow:\nUser-agent: *\nDisallow: /', new URL(pageUrl)), true)
 })
 
+test('robots 通配符支持空匹配、结尾锚定和字面量符号，匹配片段不重叠', () => {
+  const cases: [string, string, boolean][] = [
+    ['/a*b$', '/ab', false],
+    ['/a*b$', '/axby', true],
+    ['/a*ab$', '/ab', true],
+    ['/a*ab$', '/aab', false],
+    ['/a**b$', '/axxb', false],
+    ['/a*', '/a', false],
+    ['/a*$', '/abc', false],
+    ['/a$', '/abc', true],
+    ['/a*b*c$', '/aXbYc', false],
+    ['/a*b*c$', '/aXcYb', true],
+    ['/a.b$', '/axb', true],
+    ['/a.b$', '/a.b', false],
+    ['/*file$', '/file/file', false],
+  ]
+  for (const [rule, path, allowed] of cases) {
+    assert.equal(robotsAllows(`User-agent: *\nDisallow: ${rule}`, new URL(`https://example.com${path}`)), allowed, rule + path)
+  }
+})
+
+test('robots 大量通配符的失败匹配不会阻塞进程', () => {
+  const source = new URL('../src/web/content.ts', import.meta.url).href
+  const code = `import assert from 'node:assert/strict'
+    import { robotsAllows } from ${JSON.stringify(source)}
+    const policy = 'User-agent: *\\nDisallow: /' + 'a*'.repeat(24) + 'b$'
+    assert.equal(robotsAllows(policy, new URL('https://example.com/' + 'a'.repeat(40))), true)`
+  execFileSync(process.execPath, ['--input-type=module', '-e', code], { timeout: 2000, stdio: 'pipe' })
+})
+
 test('搜索校验参数、发送固定预算请求，过滤危险链接并限制次数', async () => {
   let calls = 0
   const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async (url, init) => {
@@ -92,6 +122,13 @@ test('搜索响应在流式读取时限制大小', async () => {
   await assert.rejects(readJsonResponse(new Response('x'.repeat(100)), 20), /大小限制/)
 })
 
+test('搜索返回 HTTP 错误时取消响应流，保留状态错误', async () => {
+  let cancelled = false
+  const response = new Response(new ReadableStream({ cancel() { cancelled = true } }), { status: 429 })
+  await assert.rejects(readJsonResponse(response), /HTTP 429/)
+  assert.equal(cancelled, true)
+})
+
 test('抓取检查 robots，返回正文，拒绝超出次数', async () => {
   const [, fetchPage] = tools()
   const result = JSON.parse(await fetchPage.execute({ url: pageUrl }, context()))
@@ -123,7 +160,7 @@ test('抓取的跳转、HTTP 错误和非文本页面不会冒充成功', async 
     { url: pageUrl, status: 200, contentType: 'application/pdf', text: 'pdf' },
     { url: pageUrl, status: 200, contentType: 'text/html', text: '<script>nothing()</script>' },
   ]) {
-    const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => url.endsWith('/robots.txt') ? { url, status: 404, contentType: '', text: '' } : page })
+    const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async url => url.endsWith('/robots.txt') ? { url, status: 404, contentType: '', text: '' } : page })
     await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /跳转|HTTP 403|只支持|静态正文/)
   }
 })
@@ -143,16 +180,16 @@ test('取消信号传到搜索请求，取消后不继续抓取', async () => {
 
 test('Agent 接通搜索、抓取和最终回答，过程保留工具消息', async () => {
   const llm: Llm = { async complete({ messages }) {
-    const results = messages.filter((m) => m.role === 'tool')
+    const results = messages.filter(m => m.role === 'tool')
     if (!results.length) return { toolCalls: [{ id: 's', name: 'web_search', arguments: { query: 'Agent' } }] }
     if (results.length === 1) return { toolCalls: [{ id: 'f', name: 'web_fetch', arguments: { url: JSON.parse(results[0].content).results[0].url } }] }
     return { content: JSON.parse(results[1].content).text + '\n来源：' + pageUrl }
   } }
   const agent = new Agent({ llm, tools: tools() })
   assert.match(await agent.run('查找并读取资料'), /可核查的正文/)
-  const toolResults = agent.session.history().filter((message) => message.role === 'tool')
+  const toolResults = agent.session.history().filter(message => message.role === 'tool')
   assert.equal(toolResults.length, 2)
-  toolResults.forEach((message) => assert.doesNotThrow(() => JSON.parse(message.content)))
+  toolResults.forEach(message => assert.doesNotThrow(() => JSON.parse(message.content)))
 })
 
 test('工具失败进入会话，模型能看到失败并说明限制', async () => {
@@ -164,7 +201,7 @@ test('工具失败进入会话，模型能看到失败并说明限制', async ()
   } }
   const agent = new Agent({ llm, tools: createWebTools({ apiKey: 'fixture-key', searchFetch: async () => new Response('do not print me', { status: 429 }) }) })
   assert.equal(await agent.run('查询资料'), '搜索失败，无法确认。')
-  assert(agent.session.snapshot().some((event) => event.payload.type === 'tool/error'))
+  assert(agent.session.snapshot().some(event => event.payload.type === 'tool/error'))
 })
 
 test('CLI 帮助、空问题与缺少配置无需联网，终端控制字符被清除', () => {

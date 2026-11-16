@@ -37,7 +37,7 @@ export class OpenAICompatibleLlm implements Llm {
       body: JSON.stringify({
         model: this.model,
         messages: input.messages.map(toWireMessage),
-        tools: input.tools.map((tool) => ({
+        tools: input.tools.map(tool => ({
           type: 'function',
           function: {
             name: tool.name,
@@ -85,7 +85,7 @@ function toWireMessage(message: Message): WireMessage {
       role: 'assistant',
       content: message.content || null,
       ...(message.toolCalls?.length ? {
-        tool_calls: message.toolCalls.map((call) => ({
+        tool_calls: message.toolCalls.map(call => ({
           id: call.id,
           type: 'function',
           function: { name: call.name, arguments: JSON.stringify(call.arguments) },

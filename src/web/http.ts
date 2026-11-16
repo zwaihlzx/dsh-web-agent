@@ -60,7 +60,7 @@ export async function readPublicPage(value: string, signal: AbortSignal): Promis
   if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
     throw new Error('DNS 解析包含非公网地址，已拒绝请求')
   }
-  const address = addresses.find((item) => item.family === 4) ?? addresses[0]
+  const address = addresses.find(item => item.family === 4) ?? addresses[0]
   const response = await new Promise<PageResponse & { location?: string }>((resolve, reject) => {
     // Pin the validated address so a second DNS lookup cannot redirect the connection to an internal host.
     const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, {
@@ -110,7 +110,10 @@ export async function readPublicPage(value: string, signal: AbortSignal): Promis
 }
 
 export async function readJsonResponse(response: Response, maxBytes = 1_000_000): Promise<unknown> {
-  if (!response.ok) throw new Error(`搜索请求失败：HTTP ${response.status}`)
+  if (!response.ok) {
+    await response.body?.cancel()
+    throw new Error(`搜索请求失败：HTTP ${response.status}`)
+  }
   if (!response.body) throw new Error('搜索返回空响应')
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []

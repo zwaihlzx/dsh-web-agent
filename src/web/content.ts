@@ -36,21 +36,42 @@ export function robotsAllows(text: string, url: URL): boolean {
     }
   }
   groups.push(group)
-  const specific = groups.filter((g) => g.agents.includes('dsh-web-agent'))
-  const selected = specific.length ? specific : groups.filter((g) => g.agents.includes('*'))
+  const specific = groups.filter(g => g.agents.includes('dsh-web-agent'))
+  const selected = specific.length ? specific : groups.filter(g => g.agents.includes('*'))
   const path = robotsPath(url.pathname + url.search)
-  const matches = selected.flatMap((g) => g.rules).filter((rule) => {
+  let allowed = true
+  let longest = -1
+  for (const rule of selected.flatMap(g => g.rules)) {
     const rulePath = robotsPath(rule.path)
-    const end = rulePath.endsWith('$')
-    const pattern = (end ? rulePath.slice(0, -1) : rulePath)
-      .split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*')
-    return new RegExp(`^${pattern}${end ? '$' : ''}`).test(path)
-  }).sort((a, b) => robotsPath(b.path).replace(/[*$]/g, '').length - robotsPath(a.path).replace(/[*$]/g, '').length || Number(b.allow) - Number(a.allow))
-  return matches[0]?.allow ?? true
+    if (!robotsMatches(path, rulePath)) continue
+    const length = rulePath.replace(/[*$]/g, '').length
+    if (length > longest || (length === longest && rule.allow)) {
+      longest = length
+      allowed = rule.allow
+    }
+  }
+  return allowed
+}
+
+function robotsMatches(path: string, rule: string): boolean {
+  const end = rule.endsWith('$')
+  const parts = (end ? rule.slice(0, -1) : rule).split('*')
+  if (!path.startsWith(parts[0])) return false
+  let offset = parts[0].length
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i]
+    if (end && i === parts.length - 1) {
+      return path.endsWith(part) && path.length - part.length >= offset
+    }
+    const index = path.indexOf(part, offset)
+    if (index < 0) return false
+    offset = index + part.length
+  }
+  return !end || offset === path.length
 }
 
 function robotsPath(value: string): string {
-  return value.replace(/[^\x00-\x7f]/gu, (character) => encodeURIComponent(character))
+  return value.replace(/[^\x00-\x7f]/gu, character => encodeURIComponent(character))
     .replace(/%([\da-f]{2})/gi, (encoded, hex: string) => {
       const character = String.fromCharCode(parseInt(hex, 16))
       return /[\w.~-]/.test(character) ? character : encoded.toUpperCase()

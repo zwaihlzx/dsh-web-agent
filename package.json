@@ -8,8 +8,15 @@
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env src/cli.ts",
+    "chat": "node --env-file-if-exists=.env src/chat.ts",
+    "lint": "oxlint src tests examples",
+    "lint:fix": "oxlint src tests examples --fix",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "demo": "node examples/web-demo.ts",
     "demo:core": "node examples/crawler-demo.ts"
+  },
+  "devDependencies": {
+    "@stylistic/eslint-plugin": "5.10.0",
+    "oxlint": "1.81.0"
   }
 }

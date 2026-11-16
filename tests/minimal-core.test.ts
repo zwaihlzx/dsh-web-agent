@@ -12,7 +12,7 @@ class CrawlerScriptedLlm implements Llm {
 
   async complete(input: { messages: Message[]; tools: ToolSpec[] }): Promise<ModelReply> {
     this.seenMessages = input.messages
-    const toolMessages = input.messages.filter((message) => message.role === 'tool')
+    const toolMessages = input.messages.filter(message => message.role === 'tool')
 
     if (toolMessages.length === 0) {
       this.calls.push('fetch_page')
@@ -73,7 +73,7 @@ test('Agent 完成抓取、提取链接并写入会话事件', async () => {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
     response.end(html)
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
   assert(address && typeof address === 'object')
   const origin = `http://127.0.0.1:${address.port}`
@@ -95,22 +95,22 @@ test('Agent 完成抓取、提取链接并写入会话事件', async () => {
     assert.deepEqual(llm.calls, ['fetch_page', 'extract_links', 'final'])
     assert.deepEqual(llm.resultLinks, [`${origin}/about`, 'https://example.com/docs'])
     assert.equal(llm.seenMessages[0].role, 'system')
-    assert.deepEqual(session.history().map((message) => message.role), [
+    assert.deepEqual(session.history().map(message => message.role), [
       'user', 'assistant', 'tool', 'assistant', 'tool', 'assistant',
     ])
 
     const events = session.snapshot()
-    assert.deepEqual(events.map((event) => event.seq), events.map((_event, index) => index + 1))
-    assert.deepEqual(events.map((event) => event.payload.type), [
+    assert.deepEqual(events.map(event => event.seq), events.map((_event, index) => index + 1))
+    assert.deepEqual(events.map(event => event.payload.type), [
       'turn/start', 'message',
       'step/start', 'message', 'tool/start', 'tool/end', 'message', 'step/end',
       'step/start', 'message', 'tool/start', 'tool/end', 'message', 'step/end',
       'step/start', 'message', 'step/end', 'turn/end',
     ])
-    assert(events.some((event) => event.payload.type === 'turn/end' && event.payload.output === output))
+    assert(events.some(event => event.payload.type === 'turn/end' && event.payload.output === output))
   } finally {
     delete process.env.TEST_PAGE_URL
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await new Promise<void>(resolve => server.close(() => resolve()))
   }
 })
 
@@ -131,7 +131,7 @@ test('未知工具作为可观察错误返回给模型', async () => {
   const output = await agent.run('尝试未知工具')
 
   assert.match(output, /未知工具：missing_tool/)
-  assert(agent.session.snapshot().some((event) => event.payload.type === 'tool/error'))
+  assert(agent.session.snapshot().some(event => event.payload.type === 'tool/error'))
 })
 
 test('超过最大步骤数时终止并记录 turn/error', async () => {
@@ -165,7 +165,7 @@ test('工具输出超过上限时被截断', async () => {
 
   await agent.run('测试截断')
 
-  const toolMessage = agent.session.history().find((message) => message.role === 'tool')
+  const toolMessage = agent.session.history().find(message => message.role === 'tool')
   assert.equal(toolMessage?.content, '01234\n...[工具输出已截断]')
 })
 
@@ -190,7 +190,7 @@ test('OpenAI 兼容适配器发送工具定义并解析工具调用', async () =
       }],
     }))
   })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
   assert(address && typeof address === 'object')
 
@@ -229,6 +229,6 @@ test('OpenAI 兼容适配器发送工具定义并解析工具调用', async () =
     const wireTools = requestBody.tools as Array<{ function: { name: string } }>
     assert.equal(wireTools[0].function.name, 'fetch_page')
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await new Promise<void>(resolve => server.close(() => resolve()))
   }
 })

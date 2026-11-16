@@ -19,14 +19,14 @@ const server = createServer((_request, response) => {
   response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
   response.end(html)
 })
-await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
 const address = server.address()
 if (!address || typeof address !== 'object') throw new Error('本地演示服务器启动失败')
 const pageUrl = `http://127.0.0.1:${address.port}/`
 
 class DemoLlm implements Llm {
   async complete(input: { messages: Message[] }): Promise<ModelReply> {
-    const toolMessages = input.messages.filter((message) => message.role === 'tool')
+    const toolMessages = input.messages.filter(message => message.role === 'tool')
     if (toolMessages.length === 0) {
       return {
         content: '先获取演示页面。',
@@ -70,5 +70,5 @@ try {
   }
   console.log(`\n事件总数：${session.snapshot().length}`)
 } finally {
-  await new Promise<void>((resolve) => server.close(() => resolve()))
+  await new Promise<void>(resolve => server.close(() => resolve()))
 }

@@ -25,6 +25,12 @@ export interface JsonSchema {
   additionalProperties?: boolean
 }
 
+export interface PromptSection {
+  name: string
+  order: number
+  text: string
+}
+
 export interface ToolSpec {
   name: string
   description: string

@@ -21,16 +21,17 @@ export async function runAgentTurn(
   session.append({ type: 'turn/start', turnId, input })
   session.append({ type: 'message', message: { role: 'user', content: input } })
 
+  let pendingCalls: ToolCall[] = []
   try {
     for (let step = 1; step <= maxSteps; step++) {
-      throwIfAborted(signal)
+      signal.throwIfAborted()
       session.append({ type: 'step/start', turnId, step })
       const reply = await llm.complete({
         messages: modelHistory(session, systemPrompt),
         tools: [...tools.values()],
         signal,
       })
-      throwIfAborted(signal)
+      signal.throwIfAborted()
 
       const assistant: Message = {
         role: 'assistant',
@@ -46,8 +47,9 @@ export async function runAgentTurn(
         return output
       }
 
+      pendingCalls = [...reply.toolCalls]
       for (const call of reply.toolCalls) {
-        throwIfAborted(signal)
+        signal.throwIfAborted()
         const output = await executeTool(
           { session, tools, maxToolOutput },
           turnId,
@@ -59,12 +61,20 @@ export async function runAgentTurn(
           type: 'message',
           message: { role: 'tool', content: output, toolCallId: call.id },
         })
+        pendingCalls.shift()
       }
       session.append({ type: 'step/end', turnId, step })
     }
     throw new Error(`超过最大步骤数 ${maxSteps}，任务已停止`)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
+    // Keep tool-call pairs complete so a cancelled turn can be followed by another.
+    for (const call of pendingCalls) {
+      session.append({
+        type: 'message',
+        message: { role: 'tool', toolCallId: call.id, content: `Error: 本轮已停止，工具未完成：${message}` },
+      })
+    }
     session.append({ type: 'turn/error', turnId, error: message })
     throw error
   }
@@ -105,8 +115,4 @@ async function executeTool(
     session.append({ type: 'tool/error', turnId, step, call, error: message })
     return `Error: ${message}`
   }
-}
-
-function throwIfAborted(signal: AbortSignal): void {
-  if (signal.aborted) throw signal.reason ?? new Error('任务已取消')
 }
