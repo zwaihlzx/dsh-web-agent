@@ -1,12 +1,8 @@
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { CrawlRunner } from './web/crawl/runner.ts'
-import { loadCrawlTask } from './web/crawl/store.ts'
+import { crawlsDirectory, loadCrawlTask } from './web/crawl/store.ts'
 import { terminalText } from './cli.ts'
 import type { CrawlEvent, CrawlScopeSpec } from './web/crawl/types.ts'
-
-const crawlsDirectory = () => join(homedir(), '.dsh-web-agent', 'crawls')
 
 function usage(): void {
   console.log(`用法:

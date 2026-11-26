@@ -11,6 +11,8 @@ import type { SessionRecord } from './core/session/store.ts'
 import { collectToolTraces, type ToolTrace } from './core/session/trace.ts'
 import { loadCliConfig, terminalText, TerminalSession, withTruncationNotice } from './cli.ts'
 import { browseToolTrace } from './trace-browser.ts'
+import { crawlPlugin } from './web/crawl/plugin.ts'
+import { crawlsDirectory } from './web/crawl/store.ts'
 import { webPlugin } from './web/plugin.ts'
 import type { WebPluginOptions } from './web/plugin.ts'
 
@@ -63,6 +65,7 @@ export async function chat(
   tracePath?: string,
   sessionRecord?: SessionRecord,
 ): Promise<void> {
+  const crawl = crawlPlugin({ directory: crawlsDirectory() })
   const session = new TerminalSession(tracePath ? (event) => {
     const { payload } = event
     appendSessionEvent(tracePath, event)
@@ -134,7 +137,7 @@ export async function chat(
         // A fresh plugin resets web budgets; the shared Session retains conversation history.
         agent = new Agent({
           llm: config.llm,
-          plugins: [webPlugin(config.webOptions)],
+          plugins: [webPlugin(config.webOptions), crawl],
           session,
           maxSteps: 8,
           maxToolOutput: 20_000,

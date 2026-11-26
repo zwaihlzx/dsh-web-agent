@@ -1,4 +1,4 @@
-import type { AgentPlugin } from '../core/index.ts'
+import type { AgentPlugin } from '../../core/index.ts'
 import { loadCrawlTask } from './store.ts'
 import type { CrawlEvent, PageRecord } from './types.ts'
 

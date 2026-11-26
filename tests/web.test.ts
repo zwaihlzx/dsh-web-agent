@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { Agent } from '../src/core/index.ts'
@@ -350,4 +350,25 @@ test('PDF 处理复用读取预算并返回原链接与页码', async () => {
   assert.equal(result.url, pageUrl)
   assert.match(result.text, /PDF 第 2 页/)
   assert.deepEqual(result.pages, [2])
+})
+
+test('DSH_FAKE_IP_RANGE=1 仅放行 198.18.0.0/15,其余保留段仍拒绝', { timeout: 10_000 }, async () => {
+  // 环境变量须在进程启动时设定,用子进程验证真实语义。
+  const script = (allowFakeIp: boolean) => [
+    'import(String.raw`./src/web/http.ts`).then(m => {',
+    '  const fakeExpected = ' + (allowFakeIp ? 'true' : 'false'),
+    '  const cases = [["198.18.0.251", fakeExpected], ["198.19.255.1", fakeExpected],',
+    '    ["127.0.0.1", false], ["10.1.2.3", false], ["192.168.1.1", false],',
+    '    ["169.254.169.254", false], ["100.64.0.1", false]]',
+    '  for (const [address, expected] of cases) {',
+    '    if (m.isPublicAddress(address) !== expected) { console.error("fail " + address); process.exit(1) }',
+    '  }',
+    '})',
+  ].join('\n')
+  const probe = (value: string | undefined, allowFakeIp: boolean) => promisify(execFile)('node', ['--experimental-strip-types', '-e', script(allowFakeIp)],
+    { cwd: process.cwd(), env: { ...process.env, ...(value === undefined ? {} : { DSH_FAKE_IP_RANGE: value }) } })
+  // 未声明:fake-ip 段照旧拒绝(默认安全)
+  await probe(undefined, false)
+  // 声明代理环境:仅 fake-ip 段放行,其余保留段(SSRF 后门)仍拒绝
+  await probe('1', true)
 })

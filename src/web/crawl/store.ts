@@ -2,8 +2,11 @@ import { randomUUID } from 'node:crypto'
 import {
   appendFileSync, closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import type { CrawlEvent, CrawlEventPayload, CrawlTask, PageRecord } from './types.ts'
+
+export const crawlsDirectory = () => join(homedir(), '.dsh-web-agent', 'crawls')
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)

@@ -121,13 +121,15 @@ export class OpenAICompatibleLlm implements Llm {
     type WireChoice = { finish_reason?: string | null; message?: { content?: unknown; tool_calls?: unknown } }
     const choice = (data as { choices?: WireChoice[] }).choices?.[0]
     const message = choice?.message
-    if (!message || typeof message !== 'object' || message.content === undefined
+    // content 允许省略或为 null(纯工具调用消息),但出现时必须是字符串;tool_calls 存在时必须是数组。
+    if (!message || typeof message !== 'object'
+      || (message.content !== undefined && message.content !== null && typeof message.content !== 'string')
       || (message.tool_calls !== undefined && message.tool_calls !== null && !Array.isArray(message.tool_calls))) {
       throw new Error('LLM 响应缺少 choices[0].message 或其字段无效')
     }
     const toolCalls = ((message.tool_calls as WireToolCall[] | null | undefined) ?? []).map(parseToolCall)
     return {
-      content: (message.content as string | null) ?? '',
+      content: (message.content as string | null | undefined) ?? '',
       ...(toolCalls.length ? { toolCalls } : {}),
       ...(typeof choice.finish_reason === 'string' ? { finishReason: choice.finish_reason } : {}),
     }

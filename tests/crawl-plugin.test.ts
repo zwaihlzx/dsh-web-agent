@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { crawlPlugin, crawlTaskToolResult } from '../src/web/crawl/plugin.ts'
 import { CrawlLog, createCrawlTask } from '../src/web/crawl/store.ts'
 
@@ -115,4 +117,40 @@ test('真实目录下的任务可被 crawl_query 读取', { timeout: 30_000 }, a
     .filter(payload => payload.type === 'message' && payload.message.role === 'tool')
   const output = (toolMessages as { message: { content: string } }[])[0]?.message.content ?? ''
   assert.match(output, /已抓 1/)
+})
+
+test('命令行聊天可按任务 ID 读取已保存的正文和来源', { timeout: 5000 }, (t) => {
+  const home = temporaryDirectory(t)
+  const id = seedTask(join(home, '.dsh-web-agent', 'crawls'))
+  const model = `
+    import assert from 'node:assert/strict'
+    globalThis.fetch = async (url, options) => {
+      assert.equal(url, 'https://fixture.invalid/v1/chat/completions')
+      const request = JSON.parse(options.body)
+      assert(request.tools.some(tool => tool.function.name === 'crawl_query'))
+      const last = request.messages.at(-1)
+      if (last.role === 'user') {
+        assert(last.content.includes(${JSON.stringify(id)}))
+        return Response.json({ choices: [{ message: { content: null, tool_calls: [{
+          id: 'query-1', function: { name: 'crawl_query', arguments: JSON.stringify({ task_id: ${JSON.stringify(id)} }) },
+        }] } }] })
+      }
+      assert.equal(last.role, 'tool')
+      assert.match(last.content, /文章一/)
+      assert.match(last.content, /正文:正文/)
+      assert(last.content.includes('https://example.com/news/1'))
+      return Response.json({ choices: [{ message: { content: '已读文章一，来源 https://example.com/news/1' } }] })
+    }
+  `
+  const cli = fileURLToPath(new URL('../src/chat.ts', import.meta.url))
+  const output = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(model), cli], {
+    env: {
+      ...process.env, HOME: home, DEEPSEEK_API_KEY: 'fixture', DEEPSEEK_MODEL: 'fixture',
+      TAVILY_API_KEY: 'fixture', DEEPSEEK_BASE_URL: 'https://fixture.invalid/v1',
+    },
+    input: `读取抓取任务 ${id}\n/exit\n`,
+    encoding: 'utf8',
+    timeout: 4000,
+  })
+  assert.match(output, /助手：已读文章一，来源 https:\/\/example\.com\/news\/1/)
 })

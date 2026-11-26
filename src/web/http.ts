@@ -18,9 +18,28 @@ for (const [ip, bits] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['
 const globalV6 = new BlockList()
 globalV6.addSubnet('2000::', 3, 'ipv6')
 
+/**
+ * 透明代理(TUN/fake-ip 模式)会把所有域名解析到保留段(常见 198.18.0.0/15),
+ * 与公网地址校验互斥。DSH_FAKE_IP_RANGE=1 显式声明本机处于该环境时,仅放行
+ * 这一段;其余保留段仍然拒绝,默认行为不变(服务器部署安全不受影响)。
+ * 运行时读取,进程内首次读取后缓存。
+ */
+let fakeIpAllowed: boolean | undefined
+
+function allowsFakeIp(): boolean {
+  if (fakeIpAllowed === undefined) fakeIpAllowed = process.env.DSH_FAKE_IP_RANGE === '1'
+  return fakeIpAllowed
+}
+
+const fakeIpRange = new BlockList()
+fakeIpRange.addSubnet('198.18.0.0', 15, 'ipv4')
+
 export function isPublicAddress(address: string): boolean {
   const family = isIP(address)
-  if (family === 4) return !blocked.check(address, 'ipv4')
+  if (family === 4) {
+    if (allowsFakeIp() && fakeIpRange.check(address, 'ipv4')) return true
+    return !blocked.check(address, 'ipv4')
+  }
   return family === 6 && globalV6.check(address, 'ipv6') && !blocked.check(address, 'ipv6')
 }
 
