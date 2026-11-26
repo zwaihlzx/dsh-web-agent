@@ -4,6 +4,7 @@ import test from 'node:test'
 import { Agent, OpenAICompatibleLlm, Session } from '../src/core/index.ts'
 import type { Llm, Message, ModelReply, ToolSpec } from '../src/core/index.ts'
 import { extractLinksTool, fetchPageTool } from '../src/core/tools/index.ts'
+import { withTruncationNotice } from '../src/cli.ts'
 
 class CrawlerScriptedLlm implements Llm {
   readonly calls: string[] = []
@@ -224,10 +225,200 @@ test('OpenAI 兼容适配器发送工具定义并解析工具调用', async () =
       }],
     })
     const wireMessages = requestBody.messages as Array<Record<string, unknown>>
+    assert.equal(wireMessages[1].content, null)
     assert.equal(wireMessages[2].role, 'tool')
     assert.equal(wireMessages[2].tool_call_id, 'prior-call')
     const wireTools = requestBody.tools as Array<{ function: { name: string } }>
     assert.equal(wireTools[0].function.name, 'fetch_page')
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('空正文截断后的追问发送空字符串，不把普通助手消息变成 null', async () => {
+  const bodies: Array<{ messages: Array<Record<string, unknown>> }> = []
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(Buffer.from(chunk))
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString()))
+    response.writeHead(200, { 'content-type': 'application/json' })
+    const truncated = bodies.length === 1
+    response.end(JSON.stringify({
+      choices: [{
+        finish_reason: truncated ? 'length' : 'stop',
+        message: { content: truncated ? null : '可以继续' },
+      }],
+    }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert(address && typeof address === 'object')
+  try {
+    const llm = new OpenAICompatibleLlm({ apiKey: 'test-key', baseUrl: `http://127.0.0.1:${address.port}/v1` })
+    const agent = new Agent({ llm, tools: [] })
+    assert.equal(await agent.run('写长回答'), '(模型未返回文本)')
+    assert.equal(await agent.run('继续'), '可以继续')
+    const assistant = bodies[1].messages.find(message => message.role === 'assistant')
+    assert.deepEqual(assistant, { role: 'assistant', content: '' })
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('模型因长度截断时保留已生成内容并在 turn/end 标记，不调高 token 上限', async () => {
+  const bodies: Record<string, unknown>[] = []
+  let finishReason = 'length'
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(Buffer.from(chunk))
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString()))
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ choices: [{ finish_reason: finishReason, message: { content: '结论见 [WebAIM](https://webaim.org/techniques/' } }] }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert(address && typeof address === 'object')
+  try {
+    const llm = new OpenAICompatibleLlm({ apiKey: 'test-key', baseUrl: `http://127.0.0.1:${address.port}/v1` })
+    const agent = new Agent({ llm, tools: [] })
+    const output = await agent.run('写长回答')
+    assert.equal(output, '结论见 [WebAIM](https://webaim.org/techniques/')
+    assert.equal(bodies[0].max_tokens, 1500)
+    assert.deepEqual(agent.session.snapshot().at(-1)?.payload, { type: 'turn/end', turnId: (agent.session.snapshot().at(-1)?.payload as { turnId: string }).turnId, output, truncated: true })
+    assert.match(withTruncationNotice(output, agent.session), /回答未写完/)
+
+    finishReason = 'stop'
+    const complete = await agent.run('再写一次')
+    const end = agent.session.snapshot().at(-1)?.payload
+    assert(end?.type === 'turn/end' && !('truncated' in end))
+    assert.equal(withTruncationNotice(complete, agent.session), complete)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('流式输出转发增量并保留工具调用解析', async () => {
+  // First call: a streamed text answer; second: streamed tool call chunks; third: plain completion.
+  const script: Array<'stream-text' | 'stream-tool' | 'plain'> = ['stream-text', 'stream-tool', 'plain']
+  let calls = 0
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(Buffer.from(chunk))
+    const body = JSON.parse(Buffer.concat(chunks).toString())
+    const mode = script[calls++] ?? 'plain'
+    response.writeHead(200, { 'content-type': mode === 'plain' ? 'application/json' : 'text/event-stream' })
+    if (mode === 'stream-text') {
+      assert.equal(body.stream, true)
+      response.end('data: {"choices":[{"delta":{"content":"第一"}}]}\n\n'
+        + 'data: {"choices":[{"delta":{"content":"部分"}}]}\n\n'
+        + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        + 'data: [DONE]\n\n')
+    } else if (mode === 'stream-tool') {
+      response.end('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"web_search","arguments":"{\\"qu"}}]}}]}\n\n'
+        + 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ery\\":\\"深度学习\\"}"}}]}}]}\n\n'
+        + 'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+        + 'data: [DONE]\n\n')
+    } else {
+      response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '最终回答' } }] }))
+    }
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert(address && typeof address === 'object')
+  try {
+    const llm = new OpenAICompatibleLlm({ apiKey: 'test-key', baseUrl: `http://127.0.0.1:${address.port}/v1` })
+    const deltas: string[] = []
+    const streamed = await llm.complete({
+      messages: [{ role: 'user', content: '测试' }],
+      tools: [],
+      signal: new AbortController().signal,
+      onDelta: text => deltas.push(text),
+    })
+    assert.deepEqual(deltas, ['第一', '部分'])
+    assert.equal(streamed.content, '第一部分')
+    assert.equal(streamed.finishReason, 'stop')
+
+    // Tool-call streaming: text deltas can be absent; the merged call must parse to real arguments.
+    const toolReply = await llm.complete({
+      messages: [{ role: 'user', content: '搜索' }],
+      tools: [{ name: 'web_search', description: '', parameters: { type: 'object', properties: {} } }],
+      signal: new AbortController().signal,
+      onDelta: () => {},
+    })
+    assert.deepEqual(toolReply.toolCalls, [{ id: 'call-1', name: 'web_search', arguments: { query: '深度学习' } }])
+    assert.equal(toolReply.finishReason, 'tool_calls')
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('流式断流没有结束标记时报错，不把半截答案当完整回答', async () => {
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(Buffer.from(chunk))
+    JSON.parse(Buffer.concat(chunks).toString())
+    response.writeHead(200, { 'content-type': 'text/event-stream' })
+    // EOF without finish_reason or [DONE]: a broken answer, not a complete one.
+    response.end('data: {"choices":[{"delta":{"content":"半截"}}]}\n\n')
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert(address && typeof address === 'object')
+  try {
+    const llm = new OpenAICompatibleLlm({ apiKey: 'test-key', baseUrl: `http://127.0.0.1:${address.port}/v1` })
+    await assert.rejects(llm.complete({
+      messages: [{ role: 'user', content: '测试' }],
+      tools: [],
+      signal: new AbortController().signal,
+      onDelta: () => {},
+    }), /流式响应中断/)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('上游忽略 stream 返回合法 JSON 时走普通解析；异常响应字段被拒绝', async () => {
+  const modes = ['plain-json', 'bad-choice', 'bad-toolcalls'] as const
+  let call = 0
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(Buffer.from(chunk))
+    JSON.parse(Buffer.concat(chunks).toString())
+    const mode = modes[call++]
+    if (mode === 'plain-json') {
+      // Gateway answered a stream request with a normal JSON completion.
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '普通 JSON 回答' } }] }))
+    } else if (mode === 'bad-choice') {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ choices: [] }))
+    } else {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'x', tool_calls: 'not-an-array' } }] }))
+    }
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert(address && typeof address === 'object')
+  try {
+    const llm = new OpenAICompatibleLlm({ apiKey: 'test-key', baseUrl: `http://127.0.0.1:${address.port}/v1` })
+    const reply = await llm.complete({
+      messages: [{ role: 'user', content: '测试' }],
+      tools: [],
+      signal: new AbortController().signal,
+      onDelta: () => {},
+    })
+    assert.equal(reply.content, '普通 JSON 回答')
+    await assert.rejects(llm.complete({
+      messages: [{ role: 'user', content: '测试' }],
+      tools: [],
+      signal: new AbortController().signal,
+    }), /字段无效|缺少/)
+    await assert.rejects(llm.complete({
+      messages: [{ role: 'user', content: '测试' }],
+      tools: [],
+      signal: new AbortController().signal,
+    }), /字段无效|缺少/)
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
   }

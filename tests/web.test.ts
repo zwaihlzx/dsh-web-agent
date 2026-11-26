@@ -9,6 +9,7 @@ import { terminalText } from '../src/cli.ts'
 import { extractPage, pageJson, robotsAllows } from '../src/web/content.ts'
 import { isPublicAddress, publicUrl, readJsonResponse, readPublicPage } from '../src/web/http.ts'
 import { createWebTools } from '../src/web/tools.ts'
+import { ToolExecutionError } from '../src/core/tools/execution-error.ts'
 
 const context = () => ({ signal: new AbortController().signal })
 const pageUrl = 'https://example.com/docs'
@@ -20,7 +21,12 @@ test('URL 与 IP 校验拒绝本机、私网、映射地址和非标准入口', 
   for (const address of ['127.0.0.1', '10.1.2.3', '169.254.169.254', '100.64.0.1', '192.0.2.1', '::1', 'fc00::1', '::ffff:8.8.8.8', '2001:db8::1', '2002:7f00:1::']) {
     assert.equal(isPublicAddress(address), false, address)
   }
-  for (const address of ['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111']) assert.equal(isPublicAddress(address), true)
+  for (const address of ['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111']) assert.equal(isPublicAddress(address), true, address)
+  // The upper half of the IPv4 space (128–255 first octet) is still global unicast: a 0.0.0.0/1
+  // whitelist would wrongly reject public resolvers and most non-US hosts. Reserved ranges stay blocked.
+  for (const address of ['142.250.190.46', '128.101.101.101', '203.107.1.1', '192.178.5.60']) {
+    assert.equal(isPublicAddress(address), true, address)
+  }
   for (const url of ['file:///tmp/a', 'http://localhost/a', 'http://foo.localhost/', 'http://127.1/', 'http://0x7f000001/', 'https://[::1]/', 'https://name:password@example.com/', 'https://example.com:8888/', 'https://example.com/' + 'a'.repeat(2050)]) {
     assert.throws(() => publicUrl(url), undefined, url)
   }
@@ -42,6 +48,19 @@ test('长网页在 JSON 序列化前缩短，转义字符不损坏结构', () =>
   assert.equal(result.truncated, true)
   assert.equal(result.url, pageUrl)
   assert(result.text.length > 0)
+})
+
+test('PDF 页码只包含实际返回正文的页面，包括 JSON 大小限制后的结果', () => {
+  const header = (page: number) => `[PDF 第 ${page} 页]\n`
+  for (const text of ['长'.repeat(6000 - header(1).length - 2 - header(2).length), '\u0001'.repeat(3000)]) {
+    const output = pageJson({ url: pageUrl, title: '', pages: [{ page: 1, text }, { page: 2, text: '后续内容' }] })
+    assert(output.length <= 12_000)
+    const result = JSON.parse(output)
+    assert.equal(result.truncated, true)
+    assert.deepEqual(result.pages, [1])
+    assert(result.text.startsWith(header(1)))
+    assert.doesNotMatch(result.text, /后续内容/)
+  }
 })
 
 test('robots 使用匹配组、最长路径和 Allow 优先，支持通配符', () => {
@@ -161,8 +180,88 @@ test('抓取的跳转、HTTP 错误和非文本页面不会冒充成功', async 
     { url: pageUrl, status: 200, contentType: 'text/html', text: '<script>nothing()</script>' },
   ]) {
     const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async url => url.endsWith('/robots.txt') ? { url, status: 404, contentType: '', text: '' } : page })
-    await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /跳转|HTTP 403|只支持|静态正文/)
+    await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /HTTP 302|HTTP 403|只支持|静态正文/)
   }
+})
+
+const redirectTools = (pages: Record<string, { status: number; location?: string; robots?: string }>, onAttempt?: () => void) => {
+  const requests: string[] = []
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', onAttempt, readPage: async (url) => {
+    requests.push(url)
+    const page = pages[url]
+    if (!page) return { url, status: 404, contentType: 'text/plain', text: '' }
+    if (page.robots !== undefined) return { url, status: 200, contentType: 'text/plain', text: page.robots }
+    if (page.location) return { url: page.location, status: page.status, contentType: '', text: '' }
+    return { url, status: page.status, contentType: 'text/html', text: `<title>${url}</title><p>正文 ${url}</p>` }
+  } })
+  return { fetchPage, requests }
+}
+
+const errorCode = (code: string) => (error: unknown) => (error as { code?: string }).code === code
+
+test('正常跳转在同一次读取内跟随，只计一次尝试并返回实际最终地址', async () => {
+  let attempts = 0
+  const { fetchPage, requests } = redirectTools({
+    'https://example.com/docs': { status: 301, location: 'https://example.com/docs/' },
+    'https://example.com/docs/': { status: 200 },
+  }, () => attempts++)
+  const result = JSON.parse(await fetchPage.execute({ url: pageUrl }, context()))
+  assert.equal(result.url, 'https://example.com/docs/')
+  assert.equal(result.requestedUrl, pageUrl)
+  assert.match(result.text, /正文 https:\/\/example.com\/docs\//)
+  assert.equal(attempts, 1)
+  assert.deepEqual(requests, ['https://example.com/robots.txt', pageUrl, 'https://example.com/docs/'])
+  await fetchPage.execute({ url: pageUrl }, context())
+  await fetchPage.execute({ url: pageUrl }, context())
+  await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), errorCode('read_limit'))
+  assert.equal(attempts, 3)
+})
+
+test('跨站跳转重新检查目标站 robots，被禁止时报 redirect_blocked 且不读取目标正文', async () => {
+  const { fetchPage, requests } = redirectTools({
+    'https://example.com/docs': { status: 302, location: 'https://example.org/private/page' },
+    'https://example.org/robots.txt': { status: 200, robots: 'User-agent: *\nDisallow: /private' },
+    'https://example.org/private/page': { status: 200 },
+  })
+  await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), (error: Error & { code?: string }) =>
+    error.code === 'redirect_blocked' && /example\.org\/private\/page/.test(error.message) && /robots/.test(error.message))
+  assert.deepEqual(requests, ['https://example.com/robots.txt', pageUrl, 'https://example.org/robots.txt'])
+})
+
+test('跳转到私网地址或超过跳转次数时停止，并给出可区分的错误码', async () => {
+  const privateTarget = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    if (url.endsWith('/robots.txt')) return { url, status: 404, contentType: '', text: '' }
+    throw new ToolExecutionError('redirect_blocked', '跳转目标禁止抓取本机、私网或保留地址')
+  } })[1]
+  await assert.rejects(privateTarget.execute({ url: pageUrl }, context()), errorCode('redirect_blocked'))
+
+  const dnsBlocked = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    if (url.endsWith('/robots.txt')) return { url, status: 404, contentType: '', text: '' }
+    if (url === pageUrl) return { url: 'https://example.net/a', status: 302, contentType: '', text: '' }
+    throw new ToolExecutionError('address_blocked', 'DNS 解析包含非公网地址，已拒绝请求')
+  } })[1]
+  await assert.rejects(dnsBlocked.execute({ url: pageUrl }, context()), errorCode('redirect_blocked'))
+
+  const { fetchPage } = redirectTools({
+    'https://example.com/docs': { status: 302, location: 'https://example.com/a' },
+    'https://example.com/a': { status: 302, location: 'https://example.com/b' },
+    'https://example.com/b': { status: 302, location: 'https://example.com/c' },
+    'https://example.com/c': { status: 302, location: 'https://example.com/d' },
+    'https://example.com/d': { status: 200 },
+  })
+  await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), errorCode('redirect_limit'))
+})
+
+test('整次读取超时报 read_timeout，用户取消仍保留取消原因', async () => {
+  const hang = (_url: string, signal: AbortSignal) =>
+    new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  const [, slow] = createWebTools({ apiKey: 'fixture-key', readTimeoutMs: 20, readPage: hang })
+  await assert.rejects(slow.execute({ url: pageUrl }, context()), errorCode('read_timeout'))
+  const controller = new AbortController()
+  const [, cancelled] = createWebTools({ apiKey: 'fixture-key', readTimeoutMs: 1000, readPage: hang })
+  const pending = cancelled.execute({ url: pageUrl }, { signal: controller.signal })
+  controller.abort(new Error('test cancelled'))
+  await assert.rejects(pending, /test cancelled/)
 })
 
 test('取消信号传到搜索请求，取消后不继续抓取', async () => {
@@ -233,4 +332,22 @@ test('CLI 在等待模型时收到 Ctrl+C 以 130 退出', { timeout: 5000 }, as
   const code = await new Promise<number | null>((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) })
   assert.equal(code, 130)
   assert.match(stderr, /任务已取消/)
+})
+
+test('PDF 处理复用读取预算并返回原链接与页码', async () => {
+  const bytes = Buffer.from('%PDF-fixture')
+  const created = createWebTools({
+    apiKey: 'fixture-key',
+    readPage: async url => url.endsWith('/robots.txt')
+      ? { url, status: 404, contentType: '', text: '' }
+      : { url, status: 200, contentType: 'application/pdf', text: '', pdf: bytes },
+    readPdf: async (input) => {
+      assert.equal(input, bytes)
+      return [{ page: 2, text: '可核对的文本' }]
+    },
+  })
+  const result = JSON.parse(await created[1].execute({ url: pageUrl }, context()))
+  assert.equal(result.url, pageUrl)
+  assert.match(result.text, /PDF 第 2 页/)
+  assert.deepEqual(result.pages, [2])
 })

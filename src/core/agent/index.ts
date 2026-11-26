@@ -17,6 +17,7 @@ export interface AgentOptions {
   systemPrompt?: string
   maxSteps?: number
   maxToolOutput?: number
+  onDelta?: (text: string) => void
 }
 
 export class Agent {
@@ -28,6 +29,7 @@ export class Agent {
   private readonly systemPrompt: string
   private readonly maxSteps: number
   private readonly maxToolOutput: number
+  private readonly onDelta?: (text: string) => void
   private readonly ownsScope: boolean
   private uninstallPlugins?: () => void
 
@@ -39,6 +41,7 @@ export class Agent {
     this.sections = options.sections ?? []
     this.maxSteps = options.maxSteps ?? 8
     this.maxToolOutput = options.maxToolOutput ?? 20_000
+    this.onDelta = options.onDelta
     this.ownsScope = options.scope === undefined
     this.scope = options.scope ?? createScope(this)
 
@@ -55,6 +58,7 @@ export class Agent {
       systemPrompt: this.resolveSystemPrompt(),
       maxSteps: this.maxSteps,
       maxToolOutput: this.maxToolOutput,
+      onDelta: this.onDelta,
     }, input, signal)
   }
 

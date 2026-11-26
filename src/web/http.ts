@@ -3,6 +3,7 @@ import { addAbortListener } from 'node:events'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { BlockList, isIP } from 'node:net'
+import { ToolExecutionError } from '../core/tools/execution-error.ts'
 
 const blocked = new BlockList()
 for (const [ip, bits] of [
@@ -43,6 +44,7 @@ export interface PageResponse {
   status: number
   contentType: string
   text: string
+  pdf?: Buffer
 }
 
 export async function readPublicPage(value: string, signal: AbortSignal): Promise<PageResponse> {
@@ -58,7 +60,7 @@ export async function readPublicPage(value: string, signal: AbortSignal): Promis
   finally { listener?.[Symbol.dispose]() }
   signal.throwIfAborted()
   if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
-    throw new Error('DNS 解析包含非公网地址，已拒绝请求')
+    throw new ToolExecutionError('address_blocked', 'DNS 解析包含非公网地址，已拒绝请求')
   }
   const address = addresses.find(item => item.family === 4) ?? addresses[0]
   const response = await new Promise<PageResponse & { location?: string }>((resolve, reject) => {
@@ -68,7 +70,7 @@ export async function readPublicPage(value: string, signal: AbortSignal): Promis
       agent: false,
       autoSelectFamily: false,
       lookup: (_host, _options, callback) => callback(null, address.address, address.family),
-      headers: { 'User-Agent': 'dsh-web-agent/1.0', Accept: 'text/html,text/plain,application/xhtml+xml', 'Accept-Encoding': 'identity' },
+      headers: { 'User-Agent': 'dsh-web-agent/1.0', Accept: 'text/html,text/plain,application/xhtml+xml,application/pdf', 'Accept-Encoding': 'identity' },
     }, (incoming) => {
       const status = incoming.statusCode ?? 0
       if (status >= 300 && status < 400 && incoming.headers.location) {
@@ -79,7 +81,7 @@ export async function readPublicPage(value: string, signal: AbortSignal): Promis
       const maxBytes = 1_000_000
       if (Number(incoming.headers['content-length'] ?? 0) > maxBytes) {
         incoming.destroy()
-        reject(new Error('网页超过 1 MB 限制'))
+        reject(new ToolExecutionError('page_too_large', '网页超过 1 MB 限制'))
         return
       }
       const chunks: Buffer[] = []
@@ -88,16 +90,21 @@ export async function readPublicPage(value: string, signal: AbortSignal): Promis
       incoming.on('data', (chunk: Buffer) => {
         size += chunk.length
         if (size > maxBytes) {
-          incoming.destroy(new Error('网页超过 1 MB 限制'))
+          incoming.destroy(new ToolExecutionError('page_too_large', '网页超过 1 MB 限制'))
           return
         }
         chunks.push(chunk)
       })
       incoming.on('end', () => {
         const contentType = incoming.headers['content-type'] ?? ''
+        const bytes = Buffer.concat(chunks)
+        if (/^application\/pdf\b/i.test(contentType)) {
+          resolve({ url: url.href, status, contentType, text: '', pdf: bytes })
+          return
+        }
         try {
           const charset = /charset\s*=\s*["']?([^;\s"']+)/i.exec(contentType)?.[1] ?? 'utf-8'
-          resolve({ url: url.href, status, contentType, text: new TextDecoder(charset).decode(Buffer.concat(chunks)) })
+          resolve({ url: url.href, status, contentType, text: new TextDecoder(charset).decode(bytes) })
         } catch { reject(new Error('网页字符编码不受支持')) }
       })
     })
@@ -106,7 +113,12 @@ export async function readPublicPage(value: string, signal: AbortSignal): Promis
   })
   if (!response.location) return response
   // Return the target without visiting it; web_fetch must check its robots policy first.
-  return { ...response, url: publicUrl(new URL(response.location, url).href).href }
+  let target: URL
+  try { target = publicUrl(new URL(response.location, url).href) }
+  catch (error) {
+    throw new ToolExecutionError('redirect_blocked', `跳转目标${error instanceof Error ? error.message : '无效'}`)
+  }
+  return { ...response, url: target.href }
 }
 
 export async function readJsonResponse(response: Response, maxBytes = 1_000_000): Promise<unknown> {

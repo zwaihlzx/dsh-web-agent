@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { ToolExecutionError } from '../tools/execution-error.ts'
 import type { Session } from '../session/index.ts'
 import type { AgentTool, Llm, Message, ToolCall } from '../types.ts'
 
@@ -9,6 +10,7 @@ export interface AgentLoopOptions {
   systemPrompt: string
   maxSteps: number
   maxToolOutput: number
+  onDelta?: (text: string) => void
 }
 
 export async function runAgentTurn(
@@ -16,7 +18,7 @@ export async function runAgentTurn(
   input: string,
   signal: AbortSignal,
 ): Promise<string> {
-  const { llm, tools, session, systemPrompt, maxSteps, maxToolOutput } = options
+  const { llm, tools, session, systemPrompt, maxSteps, maxToolOutput, onDelta } = options
   const turnId = randomUUID()
   session.append({ type: 'turn/start', turnId, input })
   session.append({ type: 'message', message: { role: 'user', content: input } })
@@ -30,6 +32,7 @@ export async function runAgentTurn(
         messages: modelHistory(session, systemPrompt),
         tools: [...tools.values()],
         signal,
+        onDelta,
       })
       signal.throwIfAborted()
 
@@ -41,10 +44,10 @@ export async function runAgentTurn(
       session.append({ type: 'message', message: assistant })
 
       if (!reply.toolCalls?.length) {
-        const output = reply.content?.trim() || '(模型未返回文本)'
+        const answer = reply.content?.trim() || '(模型未返回文本)'
         session.append({ type: 'step/end', turnId, step })
-        session.append({ type: 'turn/end', turnId, output })
-        return output
+        session.append({ type: 'turn/end', turnId, output: answer, ...(reply.finishReason === 'length' ? { truncated: true as const } : {}) })
+        return answer
       }
 
       pendingCalls = [...reply.toolCalls]
@@ -68,7 +71,7 @@ export async function runAgentTurn(
     throw new Error(`超过最大步骤数 ${maxSteps}，任务已停止`)
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    // Keep tool-call pairs complete so a cancelled turn can be followed by another.
+    // Keep tool-call pairs complete in the saved record.
     for (const call of pendingCalls) {
       session.append({
         type: 'message',
@@ -81,7 +84,7 @@ export async function runAgentTurn(
 }
 
 function modelHistory(session: Session, systemPrompt: string): Message[] {
-  const history = session.history()
+  const history = session.history({ includeFailedTurns: false })
   return systemPrompt
     ? [{ role: 'system', content: systemPrompt }, ...history]
     : history
@@ -112,7 +115,8 @@ async function executeTool(
     return clipped
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    session.append({ type: 'tool/error', turnId, step, call, error: message })
+    const code = error instanceof ToolExecutionError ? error.code : undefined
+    session.append({ type: 'tool/error', turnId, step, call, error: message, ...(code ? { code } : {}) })
     return `Error: ${message}`
   }
 }

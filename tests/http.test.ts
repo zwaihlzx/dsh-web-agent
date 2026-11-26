@@ -99,7 +99,8 @@ test('公网传输：重定向只返回目标，私网目标被拒绝，不自�
   assert.equal(network.requests, 1)
 
   network.headers.location = 'http://127.0.0.1/private'
-  await assert.rejects(readPublicPage('https://fixture.invalid/docs', new AbortController().signal), /禁止抓取/)
+  await assert.rejects(readPublicPage('https://fixture.invalid/docs', new AbortController().signal),
+    (error: Error & { code?: string }) => error.code === 'redirect_blocked' && /禁止抓取/.test(error.message))
   assert.equal(network.requests, 2)
 })
 

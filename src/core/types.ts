@@ -16,6 +16,7 @@ export interface Message {
 export interface ModelReply {
   content?: string
   toolCalls?: ToolCall[]
+  finishReason?: string
 }
 
 export interface JsonSchema {
@@ -46,6 +47,7 @@ export interface Llm {
     messages: Message[]
     tools: ToolSpec[]
     signal: AbortSignal
+    onDelta?: (text: string) => void
   }): Promise<ModelReply>
 }
 
@@ -55,9 +57,9 @@ export type SessionEventPayload =
   | { type: 'message'; message: Message }
   | { type: 'tool/start'; turnId: string; step: number; call: ToolCall }
   | { type: 'tool/end'; turnId: string; step: number; call: ToolCall; output: string }
-  | { type: 'tool/error'; turnId: string; step: number; call: ToolCall; error: string }
+  | { type: 'tool/error'; turnId: string; step: number; call: ToolCall; error: string; code?: string }
   | { type: 'step/end'; turnId: string; step: number }
-  | { type: 'turn/end'; turnId: string; output: string }
+  | { type: 'turn/end'; turnId: string; output: string; truncated?: true }
   | { type: 'turn/error'; turnId: string; error: string }
 
 export interface SessionEvent {

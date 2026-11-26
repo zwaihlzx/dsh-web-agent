@@ -1,14 +1,24 @@
 import type { AgentTool } from '../core/types.ts'
+import { ToolExecutionError } from '../core/tools/execution-error.ts'
 import { extractPage, pageJson, robotsAllows } from './content.ts'
-import { publicUrl, readJsonResponse, readPublicPage } from './http.ts'
+import { extractPdf } from './pdf.ts'
+import { publicUrl, readJsonResponse, readPublicPage, type PageResponse } from './http.ts'
+
+export const webLimits = { search: 2, read: 3 } as const
+const maxRedirects = 3
+const readTimeoutMs = 15_000
 
 export function createWebTools(options: {
   apiKey: string
   searchFetch?: typeof fetch
   readPage?: typeof readPublicPage
+  readPdf?: typeof extractPdf
+  readTimeoutMs?: number
+  onAttempt?: (kind: keyof typeof webLimits) => void
 }): AgentTool[] {
   const searchFetch = options.searchFetch ?? fetch
   const readPage = options.readPage ?? readPublicPage
+  const readTimeout = options.readTimeoutMs ?? readTimeoutMs
   let searches = 0
   let pages = 0
   return [{
@@ -21,8 +31,9 @@ export function createWebTools(options: {
       }
       if (!options.apiKey.trim()) throw new Error('缺少 TAVILY_API_KEY')
       context.signal.throwIfAborted()
-      if (searches >= 2) throw new Error('搜索次数已达上限 2')
+      if (searches >= webLimits.search) throw new ToolExecutionError('search_limit', `搜索次数已达上限 ${webLimits.search}`)
       searches++
+      options.onAttempt?.('search')
       const response = await searchFetch('https://api.tavily.com/search', {
         method: 'POST', redirect: 'error',
         headers: { Authorization: `Bearer ${options.apiKey}`, 'Content-Type': 'application/json' },
@@ -51,31 +62,87 @@ export function createWebTools(options: {
     },
   }, {
     name: 'web_fetch',
-    description: '读取一个公开网页的静态正文，返回来源 URL、标题、正文和截断标记。最多读取三页；不执行网页脚本。',
+    description: `读取公开静态网页或 PDF 前八页的可选文字，返回最终来源 URL、标题、正文和截断标记。同一次读取最多跟随 ${maxRedirects} 次跳转，只计一次。最多读取三页；不执行网页脚本。`,
     parameters: { type: 'object', properties: { url: { type: 'string', description: '完整 http/https 公网网页地址' } }, required: ['url'], additionalProperties: false },
     async execute(args, context) {
       const url = publicUrl(args.url)
       context.signal.throwIfAborted()
-      if (pages >= 3) throw new Error('网页读取次数已达上限 3')
+      if (pages >= webLimits.read) throw new ToolExecutionError('read_limit', `网页读取次数已达上限 ${webLimits.read}`)
       pages++
-      const signal = AbortSignal.any([context.signal, AbortSignal.timeout(15_000)])
-      const robots = await readPage(new URL('/robots.txt', url).href, signal)
-      if (robots.status !== 404 && robots.status !== 410) {
-        if (robots.status !== 200 || !/^text\/plain\b/i.test(robots.contentType)) {
-          throw new Error('无法确认 robots.txt 访问规则，停止抓取')
+      options.onAttempt?.('read')
+      const timeout = AbortSignal.timeout(readTimeout)
+      const signal = AbortSignal.any([context.signal, timeout])
+      try {
+        return await readSource(url, signal)
+      } catch (error) {
+        if (timeout.aborted && !context.signal.aborted) {
+          throw new ToolExecutionError('read_timeout', `读取超过 ${readTimeout / 1000} 秒，已停止`)
         }
-        if (!robotsAllows(robots.text, url)) throw new Error('robots.txt 禁止抓取该路径')
+        throw error
       }
-      const page = await readPage(url.href, signal)
-      // A redirect may have different robots rules. Reject it rather than fetching unchecked target pages.
-      if (page.url !== url.href) throw new Error(`网页发生跳转，请使用最终地址重新请求：${page.url}`)
-      if (page.status < 200 || page.status >= 300) throw new Error(`网页请求失败：HTTP ${page.status}`)
-      if (!/^(text\/html|application\/xhtml\+xml|text\/plain)\b/i.test(page.contentType)) {
-        throw new Error('只支持 HTML 或纯文本网页')
-      }
-      const content = /^text\/plain\b/i.test(page.contentType) ? { title: '', text: page.text.trim() } : extractPage(page.text)
-      if (!content.text) throw new Error('网页没有可读取的静态正文')
-      return pageJson({ url: page.url, ...content })
     },
   }]
+
+  async function readSource(url: URL, signal: AbortSignal): Promise<string> {
+    const robotsByOrigin = new Map<string, PageResponse>()
+    let target = url
+    for (let hop = 0; ; hop++) {
+      const prefix = hop ? `跳转目标 ${target.href} ` : ''
+      let robots = robotsByOrigin.get(target.origin)
+      if (!robots) {
+        robots = await readPage(new URL('/robots.txt', target).href, signal)
+        robotsByOrigin.set(target.origin, robots)
+      }
+      if (robots.status !== 404 && robots.status !== 410) {
+        if (robots.status !== 200 || !/^text\/plain\b/i.test(robots.contentType)) {
+          throw new ToolExecutionError('site_rules_unavailable', `${prefix}无法确认 robots.txt 访问规则，停止抓取`)
+        }
+        if (!robotsAllows(robots.text, target)) {
+          throw hop
+            ? new ToolExecutionError('redirect_blocked', `${prefix}被 robots.txt 禁止抓取，已停止`)
+            : new ToolExecutionError('site_blocked', 'robots.txt 禁止抓取该路径')
+        }
+      }
+      let page: PageResponse
+      try {
+        page = await readPage(target.href, signal)
+      } catch (error) {
+        if (hop && error instanceof ToolExecutionError && error.code === 'address_blocked') {
+          throw new ToolExecutionError('redirect_blocked', prefix + error.message)
+        }
+        throw error
+      }
+      if (page.status >= 300 && page.status < 400 && page.url !== target.href) {
+        if (hop >= maxRedirects) throw new ToolExecutionError('redirect_limit', `跳转超过 ${maxRedirects} 次，已停止：${page.url}`)
+        try {
+          target = publicUrl(page.url)
+        } catch (error) {
+          throw new ToolExecutionError('redirect_blocked', `跳转目标${error instanceof Error ? error.message : '无效'}`)
+        }
+        continue
+      }
+      return readContent(page, page.url === url.href ? {} : { requestedUrl: url.href }, signal)
+    }
+  }
+
+  async function readContent(page: PageResponse, requested: { requestedUrl?: string }, signal: AbortSignal): Promise<string> {
+    if (page.status < 200 || page.status >= 300) {
+      const code = page.status === 401 || page.status === 403 ? 'site_blocked' : [404, 410].includes(page.status) ? 'source_not_found' : 'read_failed'
+      throw new ToolExecutionError(code, `网页请求失败：HTTP ${page.status}`)
+    }
+    if (page.pdf) {
+      const extractedPages = await (options.readPdf ?? extractPdf)(page.pdf, signal).catch((error: unknown) => {
+        signal.throwIfAborted()
+        throw new ToolExecutionError('pdf_extract_failed', error instanceof Error ? error.message : 'PDF 文本提取失败')
+      })
+      if (!extractedPages.length) throw new ToolExecutionError('pdf_no_text', 'PDF 无可提取文字，可能是扫描版')
+      return pageJson({ url: page.url, ...requested, title: '', pages: extractedPages })
+    }
+    if (!/^(text\/html|application\/xhtml\+xml|text\/plain)\b/i.test(page.contentType)) {
+      throw new Error('只支持 HTML 或纯文本网页')
+    }
+    const content = /^text\/plain\b/i.test(page.contentType) ? { title: '', text: page.text.trim() } : extractPage(page.text)
+    if (!content.text) throw new Error('网页没有可读取的静态正文')
+    return pageJson({ url: page.url, ...requested, ...content })
+  }
 }

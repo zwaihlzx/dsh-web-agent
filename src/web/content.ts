@@ -1,3 +1,5 @@
+import type { PdfPage } from './pdf.ts'
+
 export function extractPage(html: string): { title: string; text: string } {
   const title = clean(/<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? '').slice(0, 200)
   // shortcut: static HTML extraction only; use a maintained parser when complex pages become a requirement.
@@ -78,12 +80,31 @@ function robotsPath(value: string): string {
     })
 }
 
-export function pageJson(page: { url: string; title: string; text: string }): string {
-  let text = page.text.slice(0, 6000)
-  let result = JSON.stringify({ ...page, text, truncated: text.length < page.text.length })
+export function pageJson(source: { url: string; requestedUrl?: string; title: string } & (
+  { text: string } | { pages: readonly PdfPage[] }
+)): string {
+  const { url, requestedUrl, title } = source
+  const pageStarts: { page: number; offset: number }[] = []
+  let fullText = ''
+  if ('pages' in source) {
+    for (const { page, text } of source.pages) {
+      fullText += `${fullText ? '\n\n' : ''}[PDF 第 ${page} 页]\n`
+      pageStarts.push({ page, offset: fullText.length })
+      fullText += text
+    }
+  } else {
+    fullText = source.text
+  }
+  const serialize = (text: string) => JSON.stringify({
+    url, requestedUrl, title, text,
+    ...('pages' in source ? { pdf: true, pages: pageStarts.filter(({ offset }) => offset < text.length).map(({ page }) => page) } : {}),
+    truncated: text.length < fullText.length,
+  })
+  let text = fullText.slice(0, 6000)
+  let result = serialize(text)
   while (result.length > 12_000) {
     text = text.slice(0, Math.floor(text.length * 0.8))
-    result = JSON.stringify({ ...page, text, truncated: true })
+    result = serialize(text)
   }
   return result
 }
