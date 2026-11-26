@@ -17,7 +17,8 @@
     "lint:fix": "oxlint src tests examples --fix",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "demo": "node examples/web-demo.ts",
-    "demo:core": "node examples/crawler-demo.ts"
+    "demo:core": "node examples/crawler-demo.ts",
+    "crawl": "node --env-file-if-exists=.env src/crawl-cli.ts"
   },
   "devDependencies": {
     "@stylistic/eslint-plugin": "5.10.0",
