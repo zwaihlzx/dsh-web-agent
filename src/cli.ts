@@ -9,9 +9,25 @@ export function terminalText(text: string): string {
   return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
 }
 
+export function withTruncationNotice(output: string, session: Session): string {
+  const last = session.snapshot().at(-1)?.payload
+  return last?.type === 'turn/end' && last.truncated ? `${output}\n[回答未写完：模型输出达到长度上限，末尾内容缺失]` : output
+}
+
 export class TerminalSession extends Session {
+  private readonly onEvent?: (event: SessionEvent) => void
+
+  constructor(onEvent?: (event: SessionEvent) => void, id?: string, events: readonly SessionEvent[] = []) {
+    super(id, events)
+    this.onEvent = onEvent
+  }
+
   override append(payload: SessionEventPayload): SessionEvent {
     const event = super.append(payload)
+    if (this.onEvent) {
+      this.onEvent(event)
+      return event
+    }
     if (payload.type === 'tool/start') console.error(terminalText(`[工具] ${payload.call.name}`))
     if (payload.type === 'tool/error') console.error(terminalText(`[工具失败] ${payload.error}`))
     return event
@@ -71,7 +87,7 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
       maxToolOutput: 20_000,
     })
     try {
-      console.log(terminalText(await agent.run(question, controller.signal)))
+      console.log(terminalText(withTruncationNotice(await agent.run(question, controller.signal), agent.session)))
     } finally {
       agent.dispose()
     }

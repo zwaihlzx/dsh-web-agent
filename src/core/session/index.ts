@@ -5,8 +5,9 @@ export class Session {
   readonly id: string
   private readonly events: SessionEvent[] = []
 
-  constructor(id = randomUUID()) {
+  constructor(id = randomUUID(), events: readonly SessionEvent[] = []) {
     this.id = id
+    this.events.push(...events.map(event => structuredClone(event)))
   }
 
   append(payload: SessionEventPayload): SessionEvent {
@@ -19,10 +20,15 @@ export class Session {
     return event
   }
 
-  history(): Message[] {
-    return this.events.flatMap(event =>
-      event.payload.type === 'message' ? [event.payload.message] : [],
-    )
+  history({ includeFailedTurns = true } = {}): Message[] {
+    const messages: Message[] = []
+    let turnStart = 0
+    for (const { payload } of this.events) {
+      if (payload.type === 'turn/start') turnStart = messages.length
+      else if (payload.type === 'message') messages.push(payload.message)
+      else if (payload.type === 'turn/error' && !includeFailedTurns) messages.length = turnStart
+    }
+    return messages
   }
 
   snapshot(): readonly SessionEvent[] {
