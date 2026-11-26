@@ -180,3 +180,20 @@ npm run local
 `web_fetch` 能提取公开 PDF 前八页的可选文字并标注页码。系统需要安装 Poppler 的 `pdftotext`，也可以用 `DSH_PDFTOTEXT` 指定其可执行文件。沿用网页抓取的 robots、1 MB、三次读取预算及超时限制。扫描件需要 OCR 时会提示无法提取文字。
 
 可以在问题里要求「用两个独立来源核验」，模型会按提示区分已读正文、转载和搜索摘要，并说明证据不足或分歧。
+
+## 站点抓取（静态阶段）
+
+把「抓一个栏目」作为独立任务,由程序控制流程,模型只读结果:
+
+```bash
+npm run crawl -- https://example.com/news/ --section /news/ --max-pages 30
+npm run crawl -- --report <任务ID>    # 四态报告:已抓/跳过(带原因)/失败(带错误码)
+npm run crawl -- --resume <任务ID>    # 中断后继续,已抓的不重抓
+```
+
+- 任务记录在 `~/.dsh-web-agent/crawls/<任务ID>/task.jsonl`,每页一条事件,逐页落盘;运行期间持有文件锁。
+- 链接发现做归一化(去 utm/hash)、范围限定(同 host + 路径前缀)、canonical 去重、分页(「下一页」/`rel=next`)识别;每条详情页记录发现它的列表页,便于查漏。
+- 抓取遵守 robots.txt、公网地址校验(与 `web_fetch` 同一规则)、同站限速、页数/时限预算。
+- 结构化提取:标题、正文、栏目(面包屑)、日期、表格、附件链接。
+- 静态阶段边界:由 JavaScript 动态加载的列表/正文会记为 `skipped(js_required)`(跳过原因里可见),浏览器渲染是下一阶段。
+- `crawl_query` 工具让聊天中的模型查询任务结果并引用原文;任务本身只能由用户在命令行创建和控制。
