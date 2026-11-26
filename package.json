@@ -9,6 +9,10 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env src/cli.ts",
     "chat": "node --env-file-if-exists=.env src/chat.ts",
+    "local": "node --env-file-if-exists=.env src/local-server.ts",
+    "user:add": "node src/local-accounts.ts add",
+    "user:reset": "node src/local-accounts.ts reset",
+    "user:disable": "node src/local-accounts.ts disable",
     "lint": "oxlint src tests examples",
     "lint:fix": "oxlint src tests examples --fix",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
