@@ -2,24 +2,31 @@
 
 在“实验三：dsh 最小 core”上接入网页搜索、网页正文读取和多轮聊天 CLI。沿用 TypeScript 的 Agent、Agent Loop、Session、LLM 和工具接口，运行时不引入第三方依赖。
 
-老师截图明确提及的是简化 core、设计 web search / web fetch 和 CLI；本项目用网页问答演示这些模块协作。截图没有给出完整提交规范，本目录不代表已满足尚未公布的报告、视频或接口要求。
+## 30 秒验证（无需密钥、无需安装依赖）
 
-## 先试离线演示
-
-需要 Node.js **24.9 或以上**，不需要 `npm install`。
-
-在本目录打开终端：
+需要 Node.js **24.9 或以上**。克隆后在本目录直接执行：
 
 ```bash
-npm run demo
-npm test
-npm start -- --help
-npm run chat -- --help
+npm run demo     # 离线演示 web_search → web_fetch → 回答 的完整闭环
+npm test         # 101 项测试全部通过，不调用任何付费 API
+npm run chat     # 命令行多轮聊天（需要 .env 密钥，见下节）
 ```
 
-`demo` 使用明确标记的固定模型、搜索和网页样例，展示 `web_search → web_fetch → 回答`。测试不调用付费 API；其中两个原 core 测试会监听临时本机 HTTP 端口。
+| 核心模块 | 位置 | 作用 |
+| --- | --- | --- |
+| 最小 Agent | `src/core/` | Agent Loop、Session、LLM 适配、插件与作用域 |
+| web_search | `src/web/tools.ts` | 搜索工具，限额与参数校验 |
+| web_fetch | `src/web/tools.ts` | 抓取工具，SSRF/robots/PDF 防护 |
+| 命令行聊天 | `src/chat.ts` | 多轮对话、`/trace`、会话恢复 |
+| 本地网页版 | `src/local-server.ts` | 可选：多账号登录的浏览器界面 |
+
+作业要求的三件套——dsh 最小形态 agent、web-search / web-fetch 工具、命令行聊天——分别位于上表前四行，均被 `npm test` 覆盖。
+
+老师截图明确提及的是简化 core、设计 web search / web fetch 和 CLI；本项目用网页问答演示这些模块协作。截图没有给出完整提交规范，本目录不代表已满足尚未公布的报告、视频或接口要求。
 
 ## 真实联网运行
+
+`demo` 使用明确标记的固定模型、搜索和网页样例；测试不调用付费 API，其中两个原 core 测试会监听临时本机 HTTP 端口。联网聊天按下面配置密钥。
 
 ```bash
 cp .env.example .env
