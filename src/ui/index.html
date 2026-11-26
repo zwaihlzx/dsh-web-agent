@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>本地研究助手</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">研</span>
+        <div>
+          <h1>本地研究助手</h1>
+          <p>Local research workspace</p>
+        </div>
+      </div>
+      <div class="account-actions">
+        <span id="account-name"></span>
+        <button id="logout-button" class="new-session-button" type="button">退出登录</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="session-panel" aria-label="会话列表">
+        <div class="panel-heading">
+          <div>
+            <span class="eyebrow">WORKSPACE</span>
+            <h2>研究会话</h2>
+          </div>
+          <button id="new-session" class="new-session-button" type="button" title="新建会话" disabled>＋ 新建</button>
+        </div>
+        <div id="session-loading" class="muted-block">正在读取本地会话…</div>
+        <nav id="session-list" class="session-list" aria-label="选择会话"></nav>
+        <div class="sidebar-note">
+          <strong>本地历史</strong>
+          <p>对话保存在本机。重启服务后，仍可打开旧会话继续研究。</p>
+        </div>
+      </aside>
+
+      <main class="chat-panel">
+        <header class="chat-header">
+          <div>
+            <span class="eyebrow">CURRENT RESEARCH</span>
+            <h2 id="session-title">正在加载…</h2>
+          </div>
+          <button id="export-button" class="export-button" type="button" hidden title="把本会话导出为 Markdown 文件">导出</button>
+          <span class="local-badge">本地会话</span>
+        </header>
+
+        <section id="messages" class="messages" aria-label="聊天消息" aria-live="polite"></section>
+
+        <p id="turn-usage" class="turn-usage" aria-live="polite" hidden></p>
+        <div id="waiting" class="waiting" hidden aria-live="polite">
+          <span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="waiting-copy">
+            <strong id="waiting-title">正在处理问题</strong>
+            <span id="waiting-hint">请稍候，完成后会自动显示结果。</span>
+          </span>
+          <button id="stop-button" class="stop-button" type="button" hidden>停止本轮</button>
+        </div>
+
+        <div id="error-banner" class="error-banner" hidden role="alert">
+          <div class="error-copy">
+            <strong id="error-title">发送未完成</strong>
+            <p id="error-text"></p>
+          </div>
+          <button id="retry-button" type="button">重试发送</button>
+        </div>
+
+        <form id="composer" class="composer">
+          <label for="question">研究问题</label>
+          <textarea id="question" rows="3" maxlength="2000" placeholder="例如：用两份独立来源核对一个说法，标出原文与 PDF 页码。" required></textarea>
+          <div class="composer-footer">
+            <span>联网问答会使用已配置的模型和搜索额度</span>
+            <button id="send-button" class="send-button" type="submit" disabled>发送问题 <span aria-hidden="true">→</span></button>
+          </div>
+        </form>
+      </main>
+
+      <aside class="evidence-panel" aria-label="来源和工具记录">
+        <section class="evidence-section">
+          <div class="panel-heading evidence-heading">
+            <div>
+              <span class="eyebrow">EVIDENCE</span>
+              <h2>来源与依据</h2>
+            </div>
+            <span id="source-count" class="count-badge">0</span>
+          </div>
+          <p class="section-description">查看已读正文、搜索摘要和未能读取的资料。</p>
+          <div id="source-notice" class="source-notice" hidden></div>
+          <div id="sources" class="source-list"></div>
+        </section>
+
+        <section class="evidence-section tools-section">
+          <div class="panel-heading evidence-heading">
+            <div>
+              <span class="eyebrow">ACTIVITY</span>
+              <h2>工具记录</h2>
+            </div>
+            <span id="tool-count" class="count-badge">0</span>
+          </div>
+          <p class="section-description">展开查看名称、参数、结果或错误。</p>
+          <div id="tools" class="tool-list"></div>
+        </section>
+      </aside>
+    </div>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

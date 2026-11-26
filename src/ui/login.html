@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>登录 · 本地研究助手</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">研</span>
+      <h1>本地研究助手</h1>
+    </div>
+    <form id="login-form" method="post" action="/login">
+      <label for="username">账号</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" maxlength="32" required>
+      <p id="login-error" class="auth-error" role="alert" hidden></p>
+      <button class="send-button" type="submit" disabled>登录</button>
+    </form>
+  </main>
+  <script type="module" src="./login.js"></script>
+</body>
+</html>
