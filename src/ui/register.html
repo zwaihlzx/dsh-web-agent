@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>注册 · 本地研究助手</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body class="login-page">
+  <main class="auth-layout">
+    <aside class="auth-intro" aria-label="本地研究助手简介">
+      <div class="auth-brand">
+        <span class="brand-mark" aria-hidden="true">研</span>
+        <span>本地研究助手</span>
+      </div>
+      <h2>网站抓取<br>与资料研究</h2>
+      <p>整理公开网站的正文、表格和附件，沿着原文链接核对来源。</p>
+    </aside>
+    <section class="login-card" aria-labelledby="auth-title">
+      <header class="auth-heading">
+        <h1 id="auth-title">创建账号</h1>
+        <p>用自己的账号保存会话和网站抓取结果。</p>
+      </header>
+      <form id="login-form" method="post" action="/register">
+        <div class="auth-field">
+          <label for="username">账号</label>
+          <input id="username" name="username" placeholder="例如 research01" autocomplete="username"
+            autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" aria-describedby="username-hint" required>
+          <p class="auth-hint" id="username-hint">3–32 位小写字母、数字、连字符或下划线，以字母或数字开头。</p>
+        </div>
+        <div class="auth-field">
+          <label for="password">密码</label>
+          <input id="password" name="password" type="password" autocomplete="new-password"
+            minlength="12" maxlength="128" aria-describedby="password-hint" required>
+          <p class="auth-hint" id="password-hint">12–128 个字符。</p>
+        </div>
+        <div class="auth-field">
+          <label for="confirm-password">确认密码</label>
+          <input id="confirm-password" name="confirmPassword" type="password" autocomplete="new-password"
+            minlength="12" maxlength="128" required>
+        </div>
+        <p id="login-error" class="auth-error" role="alert" hidden></p>
+        <button class="send-button" type="submit" disabled>注册并登录</button>
+        <a class="auth-link" href="/login">已有账号，返回登录</a>
+      </form>
+    </section>
+  </main>
+  <script type="module" src="./login.js"></script>
+</body>
+</html>

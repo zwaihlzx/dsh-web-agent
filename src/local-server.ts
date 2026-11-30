@@ -1,22 +1,27 @@
 import { randomBytes } from 'node:crypto'
 import { readFile, realpath, writeFile } from 'node:fs/promises'
-import { mkdirSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Agent, type Llm } from './core/index.ts'
 import { appendSessionEvent, createSessionRecord, deleteSessionRecord, loadSessionRecord, lockSessionRecord } from './core/session/store.ts'
 import { loadCliConfig, TerminalSession } from './cli.ts'
-import { accountVersion, authenticateAccount, browserSessions } from './local-accounts.ts'
+import { accountVersion, authenticateAccount, browserSessions, registerAccount, RegistrationError } from './local-accounts.ts'
+import { crawlReportMarkdown, crawlSummary, crawlView } from './local-crawl-view.ts'
 import { sessionSummary, sessionView, turnReadCount } from './local-session-view.ts'
-import { resolveCitation } from './ui/answer.js'
+import { resolveCitation, type AnswerCitation } from './ui/answer.js'
+import { crawlPlugin } from './web/crawl/plugin.ts'
+import { CrawlRunner } from './web/crawl/runner.ts'
+import { loadCrawlTask } from './web/crawl/store.ts'
+import { publicUrl } from './web/http.ts'
 import { webPlugin, type WebPluginOptions } from './web/plugin.ts'
 import { webLimits } from './web/tools.ts'
 
 const host = '127.0.0.1'
 const port = 8787
 const uiDirectory = fileURLToPath(new URL('./ui/', import.meta.url))
-const assetTypes = { html: 'text/html', css: 'text/css', js: 'text/javascript' } as const
+const assetTypes = { html: 'text/html', css: 'text/css', js: 'text/javascript', jpg: 'image/jpeg' } as const
 const loginAge = 8 * 60 * 60
 const loginCookie = 'dsh_research_login'
 
@@ -34,7 +39,7 @@ function json(response: ServerResponse, status: number, value: unknown): void {
   response.end(JSON.stringify(value))
 }
 
-async function jsonBody(request: IncomingMessage): Promise<{ content?: unknown; username?: unknown; password?: unknown } | null> {
+async function jsonBody(request: IncomingMessage): Promise<Record<string, unknown> | null> {
   if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw new HttpError(415, '请求必须使用 application/json')
   }
@@ -45,7 +50,11 @@ async function jsonBody(request: IncomingMessage): Promise<{ content?: unknown; 
     if (size > 16_384) throw new HttpError(413, '请求超过 16 KiB')
     chunks.push(chunk)
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString()) } catch { throw new HttpError(400, '请求不是有效 JSON') }
+  try {
+    const data = JSON.parse(Buffer.concat(chunks).toString())
+    if (data && typeof data === 'object' && !Array.isArray(data)) return data
+  } catch { /* Report malformed input below. */ }
+  throw new HttpError(400, '请求不是有效 JSON 对象')
 }
 
 async function questionFrom(request: IncomingMessage): Promise<string> {
@@ -59,7 +68,7 @@ type SessionView = Awaited<ReturnType<typeof sessionView>>
 
 // Markdown export reuses the browser citation rules: verified reads become links, anything else
 // stays plain text with its verification note, so the export and the page never disagree.
-function citationMarkdown(text: string, citations: readonly unknown[]): string {
+function citationMarkdown(text: string, citations: readonly AnswerCitation[]): string {
   return text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (whole, label: string, url: string) => {
     const citation = resolveCitation(url, label, citations)
     if (!citation.href) return `${citation.label}（${citation.note ?? '未核实'}）`
@@ -89,23 +98,34 @@ function exportMarkdown(view: SessionView): string {
   return lines.join('\n')
 }
 
-export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptions; publicOrigin?: string }, ownerDirectory: string) {
+export function createLocalServer(config: {
+  llm: Llm
+  webOptions: WebPluginOptions
+  publicOrigin?: string
+  allowRegistration?: boolean
+}, ownerDirectory: string) {
   const publicOrigin = config.publicOrigin ? new URL(config.publicOrigin) : undefined
   if (publicOrigin && (publicOrigin.protocol !== 'https:' || publicOrigin.href !== publicOrigin.origin + '/')) {
     throw new Error('DSH_PUBLIC_ORIGIN 必须是 HTTPS 站点地址，且只能包含域名和可选端口')
   }
+  const allowRegistration = config.allowRegistration ?? !publicOrigin
+  // Follow the CLI's DSH_FAKE_IP_RANGE declaration: transparent-proxy (fake-ip) machines can crawl;
+  // default stays strict so server deployments are unaffected.
+  const fakeIpAllowed = process.env.DSH_FAKE_IP_RANGE === '1'
   // shortcut: login tokens are held in one process. Use shared storage when running multiple instances.
   const logins = new Map<string, { username: string; version: string; expiresAt: number }>()
-  let pendingLogins = 0
+  let pendingAuth = 0
   const cookie = (token: string, age: number) =>
     `${loginCookie}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${publicOrigin ? '; Secure' : ''}`
   let running: { directory: string; id: string; token: string; controller: AbortController; stopRequested: boolean } | undefined
+  let runningCrawl: CrawlRunState | undefined
   const revoke = (token: string) => {
     logins.delete(token)
     if (running?.token === token) {
       running.stopRequested = true
       running.controller.abort(new Error('账号已退出'))
     }
+    if (runningCrawl?.token === token) runningCrawl.controller.abort()
   }
   const currentLogin = (token: string) => {
     const login = logins.get(token)
@@ -121,10 +141,48 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
       throw new HttpError(409, '无法读取会话记录，原文件未覆盖')
     }
   }
+  const readCrawl = (directory: string, id: string) => {
+    try {
+      return loadCrawlTask(directory, id)
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('抓取任务不存在')) throw new HttpError(404, '抓取任务不存在')
+      throw new HttpError(409, '无法读取抓取任务')
+    }
+  }
+  interface CrawlRunState {
+    directory: string
+    id: string
+    token: string
+    controller: AbortController
+    subscribers: Set<(event: Record<string, unknown>) => void>
+    lastProgress: Record<string, unknown>
+  }
+
+  const publishCrawlEvent = (run: CrawlRunState, event: Record<string, unknown>) => {
+    run.lastProgress = event
+    for (const send of run.subscribers) send(event)
+  }
+
+  const runCrawl = (runner: CrawlRunner, directory: string, token: string) => {
+    const controller = new AbortController()
+    const active: CrawlRunState = { directory, id: runner.id, token, controller, subscribers: new Set(), lastProgress: {} }
+    runningCrawl = active
+    const timer = setInterval(() => currentLogin(token), 1000).unref()
+    // An interrupted task has no terminal event. Its saved pages can be inspected and the task resumed.
+    void runner.run(controller.signal, progress => publishCrawlEvent(active, { type: 'progress', ...progress })).catch(() => {}).finally(() => {
+      clearInterval(timer)
+      publishCrawlEvent(active, { type: 'end', status: 'stopped' })
+      // End every subscriber's stream: clients finish their fetch and fall back to polling.
+      for (const send of active.subscribers) send({ type: 'end', status: 'stopped' })
+      active.subscribers.clear()
+      if (runningCrawl === active) runningCrawl = undefined
+    })
+  }
 
   const runTurn = async (
     response: ServerResponse,
     directory: string,
+    crawlDirectory: string,
     id: string,
     token: string,
     question: string,
@@ -187,7 +245,7 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
           throw error
         }
       } }
-      const agent = new Agent({ llm, session, plugins: [plugin] })
+      const agent = new Agent({ llm, session, plugins: [plugin, crawlPlugin({ directory: crawlDirectory, structured: true })] })
       const controller = new AbortController()
       const active = { directory, id, token, controller, stopRequested: false }
       const deadline = AbortSignal.timeout(120_000)
@@ -238,7 +296,7 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
     }
   }
 
-  return createServer({ requestTimeout: 15_000 }, async (request, response) => {
+  const server = createServer({ requestTimeout: 15_000 }, async (request, response) => {
     response.setHeader('Cache-Control', 'no-store')
     response.setHeader('X-Content-Type-Options', 'nosniff')
     response.setHeader('Referrer-Policy', 'no-referrer')
@@ -248,7 +306,7 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
       const origin = publicOrigin?.origin ?? `http://${authority}`
       const method = request.method
       const path = request.url ?? ''
-      const page = path === '/' || path === '/index.html' || path === '/login'
+      const page = path === '/' || path === '/index.html' || path === '/login' || path === '/crawl' || path === '/register'
       if (request.headers.host !== authority
         || (request.headers.origin !== undefined && request.headers.origin !== origin)
         || ((method === 'POST' || method === 'DELETE') && request.headers.origin !== origin)
@@ -259,15 +317,21 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
       const token = /(?:^|;\s*)dsh_research_login=([A-Za-z0-9_-]{43})(?:;|$)/.exec(request.headers.cookie ?? '')?.[1] ?? ''
       const username = currentLogin(token)?.username
 
-      if (method === 'POST' && path === '/api/auth/login') {
+      const registering = path === '/api/auth/register'
+      if (method === 'POST' && (path === '/api/auth/login' || registering)) {
+        if (registering && !allowRegistration) throw new HttpError(404, '自助注册未开放')
+        if (registering && username) throw new HttpError(409, '请先退出当前账号')
         const body = await jsonBody(request)
-        if (pendingLogins >= 4) throw new HttpError(429, '登录请求较多，请稍后再试')
+        if (pendingAuth >= 4) throw new HttpError(429, '账号请求较多，请稍后再试')
         let signedIn
-        pendingLogins++
+        pendingAuth++
         try {
-          signedIn = await authenticateAccount(ownerDirectory, body?.username, body?.password)
+          signedIn = await (registering ? registerAccount : authenticateAccount)(ownerDirectory, body?.username, body?.password)
+        } catch (error) {
+          if (error instanceof RegistrationError) throw new HttpError(error.status, error.message)
+          throw error
         } finally {
-          pendingLogins--
+          pendingAuth--
         }
         if (!signedIn) throw new HttpError(401, '账号或密码不正确')
         if (response.destroyed) return
@@ -279,7 +343,7 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
         const next = randomBytes(32).toString('base64url')
         logins.set(next, { ...signedIn, expiresAt: now + loginAge * 1000 })
         response.setHeader('Set-Cookie', cookie(next, loginAge))
-        json(response, 200, { username: signedIn.username })
+        json(response, registering ? 201 : 200, { username: signedIn.username })
         return
       }
       if (method === 'POST' && path === '/api/auth/logout') {
@@ -297,13 +361,107 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
         return
       }
       if (method === 'GET' && page) {
-        const destination = username ? '/' : '/login'
+        const authPage = path === '/register' && allowRegistration ? '/register' : '/login'
+        const destination = username ? (path === '/crawl' ? '/crawl' : '/') : authPage
         if (path !== destination) {
           response.writeHead(303, { Location: destination }).end()
           return
         }
       }
       const directory = username === 'owner' ? ownerDirectory : join(ownerDirectory + '-users', username ?? '')
+      const crawlDirectory = join(ownerDirectory + '-crawls', username ?? '')
+      if (path === '/api/crawls') {
+        if (method === 'GET') {
+          const entries = existsSync(crawlDirectory) ? readdirSync(crawlDirectory, { withFileTypes: true }) : []
+          json(response, 200, entries.flatMap((entry) => {
+            if (!entry.isDirectory()) return []
+            try {
+              const active = runningCrawl?.directory === crawlDirectory && runningCrawl.id === entry.name
+              return [crawlSummary(loadCrawlTask(crawlDirectory, entry.name), active)]
+            } catch { return [] }
+          }).sort((left, right) => right.createdAt.localeCompare(left.createdAt)))
+          return
+        }
+        if (method === 'POST') {
+          const body = await jsonBody(request)
+          if (!currentLogin(token)) throw new HttpError(401, '请先登录')
+          if (runningCrawl) throw new HttpError(409, '已有抓取任务正在运行')
+          let entry: URL
+          try { entry = publicUrl(body?.entry, false) } catch { throw new HttpError(400, '请输入公开的 HTTP 或 HTTPS 网址') }
+          const section = body?.section ?? ''
+          const maxPages = body?.maxPages ?? 30
+          if (typeof section !== 'string' || section.length > 500 || (section && !/^\/[^?#]*$/.test(section))) {
+            throw new HttpError(400, '栏目范围需为以 / 开头的路径')
+          }
+          if (typeof maxPages !== 'number' || !Number.isInteger(maxPages) || maxPages < 1 || maxPages > 100) {
+            throw new HttpError(400, '页面上限须为 1–100')
+          }
+          if (body?.browser !== undefined && typeof body.browser !== 'boolean') throw new HttpError(400, '浏览器模式参数无效')
+          const runner = CrawlRunner.start({
+            directory: crawlDirectory, budget: { maxPages },
+            scope: { entry: entry.href, includePrefixes: section ? [section] : [], excludePrefixes: [], browser: body?.browser !== false },
+            readPage: config.webOptions.readPage, allowFakeIp: fakeIpAllowed,
+          })
+          runCrawl(runner, crawlDirectory, token)
+          json(response, 201, { id: runner.id })
+          return
+        }
+      }
+      const crawlMatch = /^\/api\/crawls\/([A-Za-z0-9][A-Za-z0-9-]{0,127})(\/stop|\/resume|\/export|\/events|\/report)?$/.exec(path)
+      if (crawlMatch) {
+        const [, id, action] = crawlMatch
+        const task = readCrawl(crawlDirectory, id)
+        const active = runningCrawl?.directory === crawlDirectory && runningCrawl.id === id ? runningCrawl : undefined
+        if (method === 'GET' && (!action || action === '/export')) {
+          if (action) response.setHeader('Content-Disposition', `attachment; filename="crawl-${id}.json"`)
+          json(response, 200, crawlView(task, Boolean(active)))
+          return
+        }
+        if (method === 'GET' && action === '/events') {
+          // ndjson progress stream: current summary first, then live events until the run ends.
+          response.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' })
+          response.flushHeaders()
+          const send = (event: Record<string, unknown>) => {
+            if (response.destroyed || response.writableEnded) return
+            response.write(JSON.stringify(event) + '\n')
+            if (event.type === 'end') response.end()
+          }
+          send(crawlSummary(task, Boolean(active)))
+          if (active) {
+            send({ type: 'progress', ...(active.lastProgress as Record<string, unknown>) })
+            active.subscribers.add(send)
+            response.once('close', () => active.subscribers.delete(send))
+          } else {
+            response.end()
+          }
+          return
+        }
+        if (method === 'GET' && action === '/report') {
+          const view = crawlView(task, Boolean(active))
+          response.writeHead(200, {
+            'Content-Type': 'text/markdown; charset=utf-8',
+            'Content-Disposition': `attachment; filename="crawl-${id}.md"`,
+          })
+          response.end(crawlReportMarkdown(view))
+          return
+        }
+        if (method === 'POST' && action === '/stop') {
+          if (!active) throw new HttpError(409, '这个任务当前没有运行')
+          active.controller.abort()
+          json(response, 200, { id })
+          return
+        }
+        if (method === 'POST' && action === '/resume') {
+          if (runningCrawl) throw new HttpError(409, '已有抓取任务正在运行')
+          if (task.events.at(-1)?.payload.type === 'task/end') throw new HttpError(409, '该任务已结束，不能继续')
+          const runner = CrawlRunner.resume({
+            directory: crawlDirectory, id, readPage: config.webOptions.readPage, allowFakeIp: fakeIpAllowed,
+          })
+          runCrawl(runner, crawlDirectory, token)
+          json(response, 200, { id })
+          return
+        }
+      }
       if (username && path.startsWith('/api/sessions')) mkdirSync(directory, { recursive: true, mode: 0o700 })
       if (path === '/api/sessions') {
         if (method === 'POST') {
@@ -398,7 +556,7 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
             return
           }
           if (running && !ownTurn) readRecord(directory, id, false)
-          await runTurn(response, directory, id, token, question, action === '/messages/stream')
+          await runTurn(response, directory, crawlDirectory, id, token, question, action === '/messages/stream')
           return
         }
       }
@@ -409,7 +567,9 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
           response.end(script)
           return
         }
-        const file = path === '/' ? 'index.html' : path === '/login' ? 'login.html' : /^\/([A-Za-z0-9_-]+\.(?:css|js))$/.exec(path)?.[1]
+        const file = path === '/' ? 'index.html' : path === '/login' ? 'login.html' : path === '/register' ? 'register.html'
+          : path === '/crawl' ? 'crawl.html' : path === '/auth-research.jpg' ? 'auth-research.jpg'
+            : /^\/([A-Za-z0-9_-]+\.(?:css|js))$/.exec(path)?.[1]
         if (file) {
           try {
             const root = await realpath(uiDirectory)
@@ -417,8 +577,10 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
             if (dirname(asset) !== root) throw new Error('界面文件不在指定目录')
             const bytes = await readFile(asset)
             const extension = file.split('.').at(-1) as keyof typeof assetTypes
-            response.writeHead(200, { 'Content-Type': `${assetTypes[extension]}; charset=utf-8` })
-            response.end(bytes)
+            response.writeHead(200, { 'Content-Type': extension === 'jpg' ? assetTypes.jpg : `${assetTypes[extension]}; charset=utf-8` })
+            response.end(path === '/login' && allowRegistration
+              ? bytes.toString('utf8').replace('id="register-link" hidden', 'id="register-link"')
+              : bytes)
             return
           } catch {
             if (path === '/') throw new HttpError(404, '网页界面尚未接入，本地 API 已可用')
@@ -436,11 +598,17 @@ export function createLocalServer(config: { llm: Llm; webOptions: WebPluginOptio
       }
     }
   })
+  server.on('close', () => runningCrawl?.controller.abort())
+  return server
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   try {
-    const server = createLocalServer({ ...loadCliConfig(), publicOrigin: process.env.DSH_PUBLIC_ORIGIN }, browserSessions())
+    const server = createLocalServer({
+      ...loadCliConfig(),
+      publicOrigin: process.env.DSH_PUBLIC_ORIGIN,
+      ...(process.env.DSH_ALLOW_REGISTRATION === '1' ? { allowRegistration: true } : {}),
+    }, browserSessions())
     server.on('error', (error) => {
       console.error(`本地服务启动失败：${error.message}`)
       process.exitCode = 1

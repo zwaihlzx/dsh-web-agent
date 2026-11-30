@@ -1,19 +1,37 @@
 import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { promisify } from 'node:util'
 
 const accountName = /^[a-z0-9][a-z0-9_-]{2,31}$/
-const deriveKey = promisify(scrypt)
+const accountNameHint = '账号需为 3–32 位小写字母、数字、连字符或下划线，并以字母或数字开头'
+const deriveKey = (password: string, salt: string, keyLength: number): Promise<Buffer> =>
+  new Promise((resolve, reject) => scrypt(password, salt, keyLength, (error, key) => error ? reject(error) : resolve(key)))
 export const browserSessions = () => join(homedir(), '.dsh-web-agent', 'browser-sessions')
 
 type Credential = { salt: string; hash: string; disabled?: boolean }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+export class RegistrationError extends Error {
+  readonly status: 400 | 409
+
+  constructor(status: 400 | 409, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
 function accountPath(directory: string, username: string): string {
-  if (!accountName.test(username)) throw new Error('账号需为 3–32 位小写字母、数字、连字符或下划线，并以字母或数字开头')
+  if (!accountName.test(username)) throw new Error(accountNameHint)
   return join(directory + '-accounts', username + '.json')
+}
+
+function validPassword(password: unknown): password is string {
+  return typeof password === 'string' && password.length >= 12 && password.length <= 128 && password.trim().length > 0
 }
 
 function newCredential(): { password: string; credential: Credential } {
@@ -24,39 +42,59 @@ function newCredential(): { password: string; credential: Credential } {
 }
 
 function readCredential(path: string): Credential | undefined {
-  let value
+  let value: unknown
   try {
     value = JSON.parse(readFileSync(path, 'utf8'))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    if (isRecord(error) && error.code === 'ENOENT') return
     throw error
   }
-  if (typeof value?.salt !== 'string' || !/^[a-f0-9]{32}$/.test(value.salt)
+  if (!isRecord(value) || typeof value.salt !== 'string' || !/^[a-f0-9]{32}$/.test(value.salt)
     || typeof value.hash !== 'string' || !/^[a-f0-9]{64}$/.test(value.hash)
     || (value.disabled !== undefined && typeof value.disabled !== 'boolean')) {
     throw new Error('账号凭据文件格式无效')
   }
-  return value
+  return {
+    salt: value.salt,
+    hash: value.hash,
+    ...(typeof value.disabled === 'boolean' ? { disabled: value.disabled } : {}),
+  }
 }
 
 export function addAccount(directory: string, username: string): string {
   const path = accountPath(directory, username)
   const { password, credential } = newCredential()
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  try {
-    writeFileSync(path, JSON.stringify(credential), { flag: 'wx', mode: 0o600 })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('该账号已存在')
-    throw error
-  }
+  createCredential(path, credential)
   return password
 }
 
-function replaceCredential(path: string, credential: Credential): void {
+export async function registerAccount(directory: string, username: unknown, password: unknown) {
+  if (typeof username !== 'string' || !accountName.test(username)) throw new RegistrationError(400, accountNameHint)
+  if (username === 'owner') throw new RegistrationError(400, '该账号名由管理员保留')
+  if (!validPassword(password)) throw new RegistrationError(400, '密码须为 12–128 个字符')
+  const path = accountPath(directory, username)
+  const salt = randomBytes(16).toString('hex')
+  const hash = (await deriveKey(password, salt, 32)).toString('hex')
+  createCredential(path, { salt, hash })
+  return { username, version: salt }
+}
+
+function createCredential(path: string, credential: Credential): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  try {
+    writeCredential(path, credential, false)
+  } catch (error) {
+    if (isRecord(error) && error.code === 'EEXIST') throw new RegistrationError(409, '该账号已存在')
+    throw error
+  }
+}
+
+function writeCredential(path: string, credential: Credential, replace: boolean): void {
   const pending = path + '.' + randomBytes(12).toString('hex') + '.tmp'
   try {
     writeFileSync(pending, JSON.stringify(credential), { flag: 'wx', mode: 0o600 })
-    renameSync(pending, path)
+    if (replace) renameSync(pending, path)
+    else linkSync(pending, path)
   } finally {
     rmSync(pending, { force: true })
   }
@@ -66,7 +104,7 @@ export function resetAccount(directory: string, username: string): string {
   const path = accountPath(directory, username)
   if (!readCredential(path)) throw new Error('账号不存在')
   const { password, credential } = newCredential()
-  replaceCredential(path, credential)
+  writeCredential(path, credential, true)
   return password
 }
 
@@ -74,7 +112,7 @@ export function disableAccount(directory: string, username: string): void {
   const path = accountPath(directory, username)
   const existing = readCredential(path)
   if (!existing) throw new Error('账号不存在')
-  replaceCredential(path, { ...existing, disabled: true })
+  writeCredential(path, { ...existing, disabled: true }, true)
 }
 
 export function accountVersion(directory: string, username: string): string | undefined {
@@ -87,10 +125,9 @@ export function accountVersion(directory: string, username: string): string | un
 export async function authenticateAccount(
   directory: string, username: unknown, password: unknown,
 ): Promise<{ username: string; version: string } | undefined> {
-  if (typeof username !== 'string' || !accountName.test(username)
-    || typeof password !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(password)) return
+  if (typeof username !== 'string' || !accountName.test(username) || !validPassword(password)) return
   const credential = readCredential(accountPath(directory, username))
-  const actual = await deriveKey(password, credential?.salt ?? '0'.repeat(32), 32) as Buffer
+  const actual = await deriveKey(password, credential?.salt ?? '0'.repeat(32), 32)
   if (credential && !credential.disabled && timingSafeEqual(actual, Buffer.from(credential.hash, 'hex'))
     && accountVersion(directory, username) === credential.salt) {
     return { username, version: credential.salt }

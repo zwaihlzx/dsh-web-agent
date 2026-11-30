@@ -1,0 +1,202 @@
+import { accountChanges, crawlRequest } from '/local-api.js'
+import { safeHttpUrl } from './answer.js'
+
+const form = document.querySelector('#crawl-form')
+const submit = form.querySelector('button')
+const tasks = document.querySelector('#crawl-tasks')
+const status = document.querySelector('#crawl-status')
+const error = document.querySelector('#crawl-error')
+const pages = document.querySelector('#crawl-pages')
+const download = document.querySelector('#crawl-download')
+const query = document.querySelector('#crawl-query')
+const stop = document.querySelector('#crawl-stop')
+const resume = document.querySelector('#crawl-resume')
+const states = { running: '抓取中', stopped: '已停止，可继续', completed: '完成', max_pages: '达到页数上限', timeout: '达到时限' }
+const reasons = {
+  navigation_page: '导航或列表页', duplicate: '链接重复或已跳转', out_of_scope: '超出范围',
+  robots_disallow: '网站抓取规则禁止', site_rules_unavailable: '无法读取网站抓取规则',
+  js_required: '需要 JavaScript', address_blocked: '地址不在公开范围',
+}
+let selected = ''
+let signature = ''
+let updating = false
+let acting = false
+let stream = null
+let streamId = ''
+let pollTimer = null
+
+// Running tasks stream their progress; everything else falls back to a slow poll.
+function followTask(id, running) {
+  const want = running ? id : ''
+  if (want === streamId) return
+  if (stream) {
+    stream.abort()
+    stream = null
+    streamId = ''
+  }
+  if (!want) return
+  const controller = new AbortController()
+  stream = controller
+  streamId = want
+  const source = fetch(`/api/crawls/${encodeURIComponent(want)}/events`, { signal: controller.signal, headers: { Accept: 'application/x-ndjson' } })
+  void source.then(async (response) => {
+    if (!response.ok || !response.body) return
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let pending = ''
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      pending += decoder.decode(value, { stream: true })
+      const lines = pending.split('\n')
+      pending = lines.pop() ?? ''
+      for (const line of lines) {
+        if (!line.trim()) continue
+        // Any live event means the task moved: re-read the full state at the next tick.
+        refresh()
+      }
+    }
+  }).catch(() => {})
+}
+
+function schedulePoll(running) {
+  // Slow poll keeps the task list fresh; live tasks are driven by their event stream.
+  const interval = running ? 20000 : 5000
+  if (pollTimer) clearInterval(pollTimer)
+  pollTimer = setInterval(refresh, interval)
+}
+
+function element(tag, text) {
+  const node = document.createElement(tag)
+  if (text !== undefined) node.textContent = text
+  return node
+}
+
+function link(text, url) {
+  const href = safeHttpUrl(url)
+  if (!href) return element('span', text)
+  const anchor = element('a', text)
+  anchor.href = href
+  anchor.target = '_blank'
+  anchor.rel = 'noopener noreferrer'
+  return anchor
+}
+
+function showError(cause) {
+  error.textContent = cause instanceof Error ? cause.message : '任务操作失败'
+  error.hidden = false
+}
+
+function renderPages(records) {
+  const expanded = new Set([...pages.querySelectorAll('details[open]')].map(item => item.dataset.url))
+  const entries = records.map((record) => {
+    const details = element('details')
+    details.dataset.url = record.url
+    details.open = expanded.has(record.url)
+    const label = record.status === 'fetched' ? '已抓取' : record.status === 'skipped' ? '跳过' : '失败'
+    details.append(element('summary', `${label} · ${record.content?.title || record.url}`), link('打开原网页', record.url))
+    if (record.status === 'fetched') {
+      const { section, publishedAt, text, tables, attachments } = record.content
+      if (section || publishedAt) details.append(element('p', [section, publishedAt?.slice(0, 10)].filter(Boolean).join(' · ')))
+      if (record.foundFrom) details.append(element('br'), link('发现此页的列表', record.foundFrom))
+      details.append(element('pre', text))
+      if (tables.length) {
+        const table = element('table')
+        table.append(element('caption', '提取的表格'))
+        for (const cells of tables) table.insertRow().append(...cells.map(cell => element('td', cell)))
+        details.append(table)
+      }
+      for (const url of attachments) details.append(link('附件 · ' + url, url), element('br'))
+    } else {
+      details.append(element('p', reasons[record.reason] ?? record.reason ?? record.error ?? record.code))
+    }
+    return details
+  })
+  pages.replaceChildren(...entries)
+}
+
+async function refresh() {
+  if (updating) return
+  updating = true
+  try {
+    const list = await crawlRequest()
+    const ids = list.map(task => task.id).join(',')
+    if (tasks.dataset.ids !== ids) {
+      tasks.dataset.ids = ids
+      tasks.replaceChildren(...(list.length ? list.map((task) => {
+        const option = element('option', task.entry)
+        option.value = task.id
+        return option
+      }) : [element('option', '暂无任务')]))
+    }
+    if (!list.some(task => task.id === selected)) selected = list[0]?.id ?? ''
+    tasks.value = selected
+    const task = list.find(item => item.id === selected)
+    const busy = list.some(item => item.status === 'running')
+    submit.disabled = acting || busy
+    resume.disabled = acting || busy
+    stop.hidden = task?.status !== 'running'
+    stop.disabled = acting
+    resume.hidden = task?.status !== 'stopped'
+    query.hidden = !task
+    download.hidden = !task
+    if (!task) {
+      status.textContent = '暂无抓取任务'
+      pages.replaceChildren()
+      signature = ''
+      return
+    }
+    const { discovered, fetched, skipped, failed } = task.counts
+    status.textContent = `${states[task.status] ?? task.status} · 已发现 ${discovered} · 已抓 ${fetched} · 跳过 ${skipped} · 失败 ${failed}`
+    followTask(task.id, task.status === 'running')
+    schedulePoll(list.some(item => item.status === 'running'))
+    query.textContent = `在研究会话中输入「查询抓取任务 ${task.id}」`
+    download.href = `/api/crawls/${encodeURIComponent(task.id)}/report`
+    const key = `${task.id}:${fetched}:${skipped}:${failed}`
+    if (signature !== key) {
+      const view = await crawlRequest('/' + encodeURIComponent(task.id))
+      if (selected === task.id) {
+        renderPages(view.pages)
+        signature = key
+      }
+    }
+  } catch (cause) {
+    showError(cause)
+  } finally {
+    updating = false
+  }
+}
+
+async function runAction(action, control) {
+  if (acting) return
+  acting = true
+  control.disabled = true
+  error.hidden = true
+  try {
+    const result = await action()
+    selected = result.id
+  } catch (cause) {
+    showError(cause)
+  } finally {
+    acting = false
+    control.disabled = false
+    await refresh()
+  }
+}
+
+form.addEventListener('submit', (event) => {
+  event.preventDefault()
+  const data = new FormData(form)
+  runAction(() => crawlRequest('', 'POST', {
+    entry: data.get('entry'), section: data.get('section'), maxPages: Number(data.get('maxPages')), browser: data.has('browser'),
+  }), submit)
+})
+tasks.addEventListener('change', () => {
+  selected = tasks.value
+  refresh()
+})
+stop.addEventListener('click', () => runAction(() => crawlRequest(`/${encodeURIComponent(selected)}/stop`, 'POST'), stop))
+resume.addEventListener('click', () => runAction(() => crawlRequest(`/${encodeURIComponent(selected)}/resume`, 'POST'), resume))
+accountChanges.addEventListener('message', () => window.location.reload())
+window.addEventListener('pageshow', (event) => { if (event.persisted) window.location.reload() })
+refresh()

@@ -11,22 +11,25 @@
 - 目录：`/Users/luzhenxiong/Claude code1/dsh-web-agent`
 - 仓库：`zwaihlzx/dsh-web-agent`（私有），分支 `main`
 - 初始提交：`d6540a3 feat: add dsh web tools and single-task CLI`；最新提交与同步状态以 `git log -1 --oneline`、`git status -sb` 为准。
-- scope/plugins、多轮 CLI、代码风格对齐及必要审查修复已完成，随本轮提交交付。
+- Agent core、网页搜索/读取、多轮 CLI、本地网页服务、账号隔离及网站抓取能力已实现。当前工作区含未提交的抓取与网页端改动；不要覆盖或重置这些改动。
 - Node：v24.21.0（要求 >= 24.9），运行时零第三方依赖；运行和测试不需要 `npm install`
-- 代码风格对齐 DeepSeek Harness 官方 `.oxlintrc.json` 的格式规则，新增 Oxlint 1.81.0 与 Stylistic 5.10.0 开发依赖。首次检查前运行 `npm ci --legacy-peer-deps`，之后使用 `npm run lint` / `npm run lint:fix`；配置覆盖源码、测试和示例。
+- 开发检查依赖通过 `npm ci --legacy-peer-deps` 安装。使用 `npm run typecheck` 检查应用源码和示例，使用 `npm run lint` / `npm run lint:fix` 检查风格。
 - 已经用户授权复用已有项目配置创建 `.env`（权限 600，Git 忽略）；2026-11-16 真实多轮联网冒烟通过。不要展示或提交密钥。
 
 常用命令：
 
 ```bash
-npm test                 # 50 个测试，当前 50/50 通过
+npm run typecheck        # 严格检查 src 与 examples
+npm run lint
+npm test                 # 默认浏览器测试跳过；不调用付费 API
+DSH_TEST_BROWSER=1 npm test  # 需要 playwright-core 与 Google Chrome
 npm run demo             # 离线演示，无密钥、无网络
 npm start -- "问题"       # 单任务联网问答
 npm run chat             # 多轮聊天，共享历史、每轮独立预算
 npm run demo:core        # 原课堂本地抓取演示
 ```
 
-## 本轮完成的工作
+## Core 插件体系交付记录（历史）
 
 按官方语义补齐并接入了三个 core 模块，web 能力改为插件：
 
@@ -98,23 +101,12 @@ await agent.run(question)
 agent.dispose()
 ```
 
-## 未完成 / 下一步
+## 当前状态与下一步
 
-按优先级：
-
-1. **多轮聊天 CLI 已完成（2026-11-16）**
-   - `npm run chat`；跨轮共用 Session，每轮新 Agent/plugin，预算不跨轮累计。
-   - `/exit` 退出；生成中 Ctrl+C 取消本轮、空闲时退出；每轮新 AbortController + 120 秒时限。
-   - 单轮错误、超时后可继续；支持 EOF、空行忽略、2000 字符校验与终端控制字符过滤。
-   - Agent Loop 中断后补齐未执行的工具响应，防止下一轮发送不完整工具历史。
-   - 新增 `tests/chat.test.ts` 的 6 个测试；当前完整测试 50/50 通过，离线 demo 和聊天帮助通过。
-2. **验证与文档已更新**
-   - `VALIDATION.md` 更新为 50 个测试，区分本轮离线验证与历史联网记录。
-   - README 新增聊天用法、core 模块范围及内存历史限制。
-3. **类型检查**：项目未安装 `tsc`，也从未跑过独立类型检查；运行验证依赖 Node 类型擦除
-4. **真实联网冒烟已完成（2026-11-16）**：验证 `web_search → web_fetch → 回答`，随后追问正确复述上一问的 `AbortSignal.timeout(delay)` 方法名，`/exit` 正常退出。
-5. **交付物**：实验报告（docx，封面用学籍信息）、答辩演示视频、课程平台提交
-6. **git**：用户已要求上传本轮成果，代码、测试与开发检查配置一并提交；`.env` 和 `node_modules` 保持忽略。
+- 网站抓取支持静态页面、分页、部分 JavaScript 列表与“加载更多”；具体限制见 README。账号注册、任务恢复和报告导出也已纳入当前工作区。
+- 最近一次完整浏览器验证记录为 2026-11-26；本轮收尾检查结果以 `VALIDATION.md` 的最新记录为准。
+- 求职打磨下一步：完成小型目标网站验收、整理架构图与演示视频，并准备简历和面试讲解。
+- 当前变更可能尚未提交；除非用户明确要求，不要替用户提交或推送。
 
 ## 关键决策与约束（不要轻易改）
 
@@ -128,4 +120,4 @@ agent.dispose()
 
 ## 给新会话的起手话术
 
-> 读 `/Users/luzhenxiong/Claude code1/dsh-web-agent/HANDOFF.md`。多轮 CLI 和必要审查修复已完成、50/50 测试通过，按「未完成 / 下一步」继续类型检查或配置后的真实联网冒烟。保留全部未提交改动。
+> 先读 `/Users/luzhenxiong/Claude code1/dsh-web-agent/PROJECT_POLISH_PLAN.md` 与 `VALIDATION.md`，查看工作区状态并保留所有未提交改动；按计划继续完成网站效果验收和演示材料。

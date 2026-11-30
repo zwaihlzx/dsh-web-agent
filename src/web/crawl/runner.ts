@@ -1,8 +1,10 @@
+import { setTimeout as sleep } from 'node:timers/promises'
 import type { ToolExecutionError } from '../../core/tools/execution-error.ts'
 import { publicUrl, readPublicPage } from '../http.ts'
 import { robotsAllows } from '../content.ts'
+import { createCrawlBrowser } from './browser.ts'
 import { CrawlLog, createCrawlTask, loadCrawlTask, lockCrawlTask } from './store.ts'
-import { canonicalOf, extractPaginationLinks, extractScopedLinks } from './discover.ts'
+import { canonicalOf, extractPaginationLinks, extractScopedLinks, inScope } from './discover.ts'
 import { extractPageContent, looksLikeDetail } from './extract.ts'
 import { crawlDefaults } from './types.ts'
 import type {
@@ -13,9 +15,10 @@ export interface CrawlRunnerOptions {
   directory: string
   scope: CrawlScopeSpec
   budget?: Partial<CrawlBudget>
-  /** 页面读取注入点,测试时替换为假实现。 */
+  /** 页面读取注入点，测试时替换为假实现。 */
   readPage?: typeof readPublicPage
-  /** 每次页面落盘后的回调,用于进度展示。 */
+  allowFakeIp?: boolean
+  /** 每次页面落盘后的回调，用于进度展示。 */
   onProgress?: (summary: CrawlSummaryView) => void
 }
 
@@ -39,26 +42,29 @@ export class CrawlRunner {
   readonly budget: CrawlBudget
   readonly scope: CrawlScopeSpec
   private readonly readPage: typeof readPublicPage
+  private readonly browser?: ReturnType<typeof createCrawlBrowser>
   private readonly onProgress?: (summary: CrawlSummaryView) => void
   private readonly knownUrls = new Map<string, 'pending' | PageRecord>()
   private readonly queue: QueueItem[] = []
   private readonly lastRequestAt = new Map<string, number>()
   private summary: CrawlSummaryView = { discovered: 0, fetched: 0, skipped: 0, failed: 0 }
-  private startedAt = 0
   private ranOnce = false
 
   /** 创建新任务。 */
   static start(options: CrawlRunnerOptions): CrawlRunner {
     const budget: CrawlBudget = { ...crawlDefaults, ...options.budget }
-    publicUrl(options.scope.entry)
+    if (!Number.isSafeInteger(budget.maxPages) || budget.maxPages < 1 ||
+      !Number.isSafeInteger(budget.maxDurationMs) || budget.maxDurationMs < 1 || budget.maxDurationMs > 86_400_000 ||
+      !Number.isSafeInteger(budget.requestDelayMs) || budget.requestDelayMs < 0) throw new Error('抓取预算无效')
+    publicUrl(options.scope.entry, options.scope.browser ? false : options.allowFakeIp)
     const task = createCrawlTask(options.directory, {
       type: 'task/start', entry: options.scope.entry, scope: options.scope, budget,
     })
     return new CrawlRunner(task, options)
   }
 
-  /** 恢复未结束的任务:已入库 URL 不重抓、不重复入库。 */
-  static resume(options: { directory: string; id: string; readPage?: typeof readPublicPage; onProgress?: CrawlRunnerOptions['onProgress'] }): CrawlRunner {
+  /** 恢复未结束的任务：已入库 URL 不重抓、不重复入库。 */
+  static resume(options: Pick<CrawlRunnerOptions, 'directory' | 'readPage' | 'onProgress' | 'allowFakeIp'> & { id: string }): CrawlRunner {
     const task: CrawlTask = loadCrawlTask(options.directory, options.id)
     const last = task.events.at(-1)?.payload
     if (last?.type === 'task/end') throw new Error('该任务已结束，不能恢复')
@@ -66,8 +72,9 @@ export class CrawlRunner {
   }
 
   private readonly task: CrawlTask
+  private readonly allowFakeIp: boolean | undefined
 
-  private constructor(task: CrawlTask, options: Pick<CrawlRunnerOptions, 'readPage' | 'onProgress'>) {
+  private constructor(task: CrawlTask, options: Pick<CrawlRunnerOptions, 'readPage' | 'onProgress' | 'allowFakeIp'>) {
     this.task = task
     this.log = new CrawlLog(task)
     this.id = task.id
@@ -75,12 +82,16 @@ export class CrawlRunner {
     if (start.type !== 'task/start') throw new Error('任务记录缺少起始事件')
     this.budget = start.budget
     this.scope = start.scope
-    this.readPage = options.readPage ?? readPublicPage
+    const readPage = options.readPage ?? readPublicPage
+    this.allowFakeIp = this.scope.browser ? false : options.allowFakeIp
+    this.readPage = (url, signal) => readPage(url, signal, this.allowFakeIp)
+    if (this.scope.browser) this.browser = createCrawlBrowser()
     this.onProgress = options.onProgress
-    // 恢复:重放已入库结果与发现记录。pending 的重新入队。
+    // 恢复：重放已入库结果与发现记录。pending 的重新入队。
     for (const { payload } of task.events) {
       if (payload.type === 'page/result') {
         this.knownUrls.set(payload.url, payload.record)
+        if (payload.record.status === 'fetched') this.knownUrls.set(payload.record.url, payload.record)
         this.bump(payload.record.status)
       } else if (payload.type === 'page/discovered' && !this.knownUrls.has(payload.url)) {
         this.knownUrls.set(payload.url, 'pending')
@@ -95,44 +106,49 @@ export class CrawlRunner {
   }
 
   /**
-   * 运行直到:队列清空(completed)、maxPages 触顶、时限用尽或外部 abort。
-   * abort 时已保存结果立即可查;不写 task/end,下次可 resume。
+   * 运行直到：队列清空(completed)、maxPages 触顶、时限用尽或外部 abort。
+   * abort 时已保存结果立即可查；不写 task/end,下次可 resume。
    */
-  async run(signal: AbortSignal): Promise<'completed' | 'max_pages' | 'timeout'> {
-    if (this.ranOnce) throw new Error('runner 只能运行一次;重新运行请 resume')
+  async run(signal: AbortSignal, onProgress?: (summary: CrawlSummaryView) => void): Promise<'completed' | 'max_pages' | 'timeout'> {
+    if (this.ranOnce) throw new Error('runner 只能运行一次；重新运行请 resume')
     this.ranOnce = true
+    const report = (summary: CrawlSummaryView) => {
+      this.onProgress?.(summary)
+      onProgress?.(summary)
+    }
     const unlock = lockCrawlTask(this.task.directory, this.id)
     const robots = this.robotsLoader()
-    this.startedAt = Date.now()
+    const deadline = AbortSignal.timeout(this.budget.maxDurationMs)
+    const taskSignal = AbortSignal.any([signal, deadline])
     let reason: 'completed' | 'max_pages' | 'timeout' = 'completed'
     try {
-      if (!this.queue.length && !this.hasSettled()) this.enqueue({ url: this.scope.entry })
-      while (this.queue.length) {
+      if (loadCrawlTask(this.task.directory, this.id).events.length !== this.task.events.length) {
+        throw new Error('任务记录已更新，请重新恢复')
+      }
+      try {
+        if (!this.queue.length && !this.hasSettled()) this.enqueue({ url: this.scope.entry })
+        while (this.queue.length) {
+          taskSignal.throwIfAborted()
+          if (this.summary.fetched >= this.budget.maxPages) {
+            reason = 'max_pages'
+            break
+          }
+          const item = this.queue.shift()!
+          if (this.knownUrls.get(item.url) !== 'pending') continue
+          await this.processUrl(item, robots, taskSignal)
+          report(this.progress)
+        }
+      } catch (error) {
         signal.throwIfAborted()
-        if (this.summary.fetched >= this.budget.maxPages) {
-          reason = 'max_pages'
-          break
-        }
-        if (Date.now() - this.startedAt > this.budget.maxDurationMs) {
-          reason = 'timeout'
-          break
-        }
-        const item = this.queue.shift()!
-        // 恢复时发现记录可能先于结果记录;已有终态的 URL 跳过,避免重抓。
-        if (this.knownUrls.get(item.url) !== 'pending') continue
-        await this.processUrl(item, robots, signal)
-        this.onProgress?.(this.progress)
+        if (!deadline.aborted) throw error
+        reason = 'timeout'
       }
       this.log.append({ type: 'task/end', reason, summary: { ...this.summary } })
       return reason
-    } catch (error) {
-      // abort/异常:保留已保存内容,不写 task/end,允许 resume。
-      if (!this.log.snapshot().at(-1) || this.log.snapshot().at(-1)?.payload.type !== 'task/end') {
-        // 不追加任何事件;进度已逐条落盘。
-      }
-      throw error
     } finally {
-      unlock()
+      try {
+        await this.browser?.close()
+      } finally { unlock() }
     }
   }
 
@@ -143,8 +159,8 @@ export class CrawlRunner {
   private robotsLoader(): (url: URL, signal: AbortSignal) => Promise<RobotsEntry> {
     const cache = new Map<string, RobotsEntry>()
     return async (url, signal) => {
-      const cached = cache.get(url.origin)
-      if (cached !== undefined) return cached
+      if (cache.has(url.origin)) return cache.get(url.origin)
+      await this.throttle(url, signal)
       const entry: RobotsEntry = await this.readPage(new URL('/robots.txt', url).href, signal)
         .then(page => ({ status: page.status, text: page.text, contentType: page.contentType }))
         .catch(() => undefined)
@@ -155,6 +171,8 @@ export class CrawlRunner {
 
   private enqueue(item: QueueItem): void {
     if (this.knownUrls.has(item.url)) return
+    // 发现软上限:同 host 全站默认下,聚合站的评论分页会无限膨胀;预算内抓不完的长尾不再入队。
+    if (this.summary.discovered >= this.budget.maxPages * 100) return
     this.knownUrls.set(item.url, 'pending')
     this.log.append({ type: 'page/discovered', url: item.url, ...(item.foundFrom ? { foundFrom: item.foundFrom } : {}) })
     this.summary.discovered++
@@ -168,7 +186,12 @@ export class CrawlRunner {
   ): Promise<void> {
     const url = new URL(item.url)
     const rules = await robots(url, signal)
-    if (rules && rules.status !== 404 && rules.status !== 410) {
+    signal.throwIfAborted()
+    if (!rules) {
+      this.settle(item, this.skip(item, 'site_rules_unavailable'))
+      return
+    }
+    if (rules.status !== 404 && rules.status !== 410) {
       if (rules.status !== 200 || !/^text\/plain\b/i.test(rules.contentType)) {
         this.settle(item, this.skip(item, 'site_rules_unavailable'))
         return
@@ -192,16 +215,16 @@ export class CrawlRunner {
     }
 
     if (page.status >= 300 && page.status < 400) {
-      // 跳转:本页记为 duplicate,目标(若在范围内)作为新 URL 入队。
+      // 跳转：本页记为 duplicate,目标（若在范围内）作为新 URL 入队。
       let target: URL
       try {
-        target = publicUrl(page.url)
+        target = publicUrl(page.url, this.allowFakeIp)
       } catch {
         this.settle(item, this.skip(item, 'address_blocked'))
         return
       }
       this.settle(item, this.skip(item, 'duplicate'))
-      if (inScopeOf(target.href, this.scope)) this.enqueue({ url: target.href, foundFrom: item.foundFrom })
+      if (inScope(target.href, this.scope)) this.enqueue({ url: target.href, foundFrom: item.foundFrom })
       return
     }
     if (page.status < 200 || page.status >= 300) {
@@ -213,32 +236,66 @@ export class CrawlRunner {
       return
     }
 
-    const html = page.text
+    let html = page.text
+    let pageUrl = item.url
+    // Static first: server-rendered HTML with real content (body text or scoped links) skips the
+    // browser — classic sites like HN never reach networkidle. A script-driven page whose static
+    // HTML is only a shell (empty container + button label) still needs the render, otherwise
+    // dynamically listed details are missed. Text alone is not a signal: button labels and
+    // navigation boilerplate are text too.
+    const staticContent = extractPageContent(page.text, item.url)
+    const staticLooksComplete = staticContent.text.replace(/\s+/g, '').length >= 300
+      || extractScopedLinks(page.text, item.url, this.scope).length >= 3
+    if (this.browser && !staticLooksComplete && !/^text\/plain\b/i.test(page.contentType)) {
+      try {
+        const rendered = await this.browser.render(page, async (target, renderSignal, document) => {
+          if ((document && !inScope(target.href, this.scope)) ||
+            (rules.status === 200 && !robotsAllows(rules.text, target))) throw new Error('页面资源超出允许范围')
+          await this.throttle(target, renderSignal)
+          return this.readPage(target.href, renderSignal)
+        }, AbortSignal.any([signal, AbortSignal.timeout(25_000)]))
+        for (const snapshot of rendered) {
+          if (inScope(snapshot.url, this.scope)) this.discoverLinks(snapshot.html, snapshot.url)
+        }
+        const first = rendered[0]
+        if (first && inScope(first.url, this.scope)) {
+          html = first.html
+          pageUrl = first.url
+        }
+      } catch (error) {
+        signal.throwIfAborted()
+        // 渲染失败不放弃本页:静态 HTML 仍按原样处理,记录里保留失败痕迹由内容空缺自然体现。
+      }
+    }
     let canonical: string | null
     try {
-      canonical = canonicalOf(html, item.url)
+      canonical = canonicalOf(html, pageUrl)
     } catch {
       canonical = null
     }
-    if (canonical && canonical !== item.url) {
-      if (this.knownUrls.has(canonical)) {
+    if (canonical && canonical !== item.url && inScope(canonical, this.scope)) {
+      const canonicalState = this.knownUrls.get(canonical)
+      if (canonicalState !== undefined && canonicalState !== 'pending') {
+        // 原版已有终态:已读到正文才丢副本;原版失败时副本就是仅存的正文来源,不能丢。
         this.settle(item, this.skip(item, 'duplicate'))
         return
       }
-      // canonical 变更:以规范地址为准重新结算。
-      this.knownUrls.delete(item.url)
-      item = { url: canonical, ...(item.foundFrom ? { foundFrom: item.foundFrom } : {}) }
+      if (canonicalState === 'pending') {
+        // 原版还在队列里:取消它(副本即将以规范地址落库,原版再抓一次只会重复)。
+        this.knownUrls.set(canonical, this.skip({ url: canonical }, 'duplicate'))
+      }
+      pageUrl = canonical
     }
 
-    const content = extractPageContent(html, item.url)
-    this.discoverLinks(html, item.url)
+    const content = extractPageContent(html, pageUrl)
+    this.discoverLinks(html, pageUrl)
     if (!looksLikeDetail(content)) {
-      // 列表页:只贡献发现,自身不作为结果落库(记 duplicate 以免重复入队)。
-      this.settle(item, this.skip(item, 'duplicate'))
+      const needsBrowser = !this.browser && !content.text.trim() && /<script\b/i.test(html)
+      this.settle(item, this.skip(item, needsBrowser ? 'js_required' : 'navigation_page'))
       return
     }
     this.settle(item, {
-      url: item.url,
+      url: pageUrl,
       ...(item.foundFrom ? { foundFrom: item.foundFrom } : {}),
       status: 'fetched',
       content,
@@ -251,12 +308,13 @@ export class CrawlRunner {
       this.enqueue({ url: link.url, foundFrom: pageUrl })
     }
     for (const next of extractPaginationLinks(html, pageUrl)) {
-      this.enqueue({ url: next.url, foundFrom: pageUrl })
+      if (inScope(next.url, this.scope)) this.enqueue({ url: next.url, foundFrom: pageUrl })
     }
   }
 
   private settle(item: QueueItem, record: PageRecord): void {
     this.knownUrls.set(item.url, record)
+    if (record.status === 'fetched') this.knownUrls.set(record.url, record)
     this.log.append({ type: 'page/result', url: item.url, record })
     this.bump(record.status)
   }
@@ -287,37 +345,11 @@ export class CrawlRunner {
   }
 
   private async throttle(url: URL, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
     const last = this.lastRequestAt.get(url.host) ?? 0
-    const wait = Math.max(this.budget.requestDelayMs - (Date.now() - last), 0)
-    if (wait > 0) await sleep(wait, signal)
-    this.lastRequestAt.set(url.host, Date.now())
+    const now = Date.now()
+    const wait = Math.max(last + this.budget.requestDelayMs - now, 0)
+    this.lastRequestAt.set(url.host, now + wait)
+    if (wait > 0) await sleep(wait, undefined, { signal })
   }
-}
-
-function inScopeOf(url: string, scope: CrawlScopeSpec): boolean {
-  try {
-    const parsed = new URL(url)
-    const entry = new URL(scope.entry)
-    if (parsed.hostname !== entry.hostname) return false
-    const includes = scope.includePrefixes.length ? scope.includePrefixes : [entry.pathname]
-    if (scope.excludePrefixes.some(prefix => parsed.pathname.startsWith(prefix))) return false
-    return includes.some(prefix => parsed.pathname.startsWith(prefix))
-  } catch {
-    return false
-  }
-}
-
-function dirnameOf(path: string): string {
-  const cut = path.lastIndexOf('/')
-  return cut === 0 ? '/' : path.slice(0, cut + 1)
-}
-
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => resolve(), ms)
-    signal.addEventListener('abort', () => {
-      clearTimeout(timer)
-      reject(signal.reason)
-    }, { once: true })
-  })
 }

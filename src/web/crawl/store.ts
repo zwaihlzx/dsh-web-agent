@@ -47,6 +47,11 @@ function validPayload(value: unknown): value is CrawlEventPayload {
   }
 }
 
+function validEvent(value: unknown, expectedSeq: number): value is CrawlEvent {
+  return isRecord(value) && value.seq === expectedSeq && typeof value.time === 'string'
+    && !Number.isNaN(Date.parse(value.time)) && validPayload(value.payload)
+}
+
 function invalidTask(id: string, detail: string): Error {
   return new Error(`损坏的抓取任务记录 ${id}：${detail}`)
 }
@@ -64,11 +69,10 @@ function parseEvents(text: string, id: string): CrawlEvent[] {
     } catch {
       throw invalidTask(id, `第 ${lineNumber} 行不是有效 JSON`)
     }
-    if (!isRecord(value) || value.seq !== lineNumber || typeof value.time !== 'string'
-      || Number.isNaN(Date.parse(value.time)) || !validPayload(value.payload)) {
+    if (!validEvent(value, lineNumber)) {
       throw invalidTask(id, `第 ${lineNumber} 行的事件结构或序号无效`)
     }
-    return value as CrawlEvent
+    return value
   })
 }
 
@@ -85,7 +89,7 @@ function taskPath(directory: string, id: string): string {
 export function createCrawlTask(
   directory: string,
   payload: CrawlEventPayload & { type: 'task/start' },
-  id = randomUUID(),
+  id: string = randomUUID(),
 ): CrawlTask {
   if (payload.type !== 'task/start') throw new Error('新任务必须以 task/start 事件开始')
   const path = taskPath(directory, id)
@@ -125,7 +129,7 @@ function existingTaskPaths(directory: string, id: string): { root: string; path:
   return { root: realRoot, path: realPath }
 }
 
-/** 持有任务文件锁;与 runner 的写入互斥,恢复期间防止两个进程同时跑同一任务。 */
+/** 持有任务文件锁；与 runner 的写入互斥，恢复期间防止两个进程同时跑同一任务。 */
 export function lockCrawlTask(directory: string, id: string): () => void {
   const lockPath = existingTaskPaths(directory, id).path + '.lock'
   let descriptor: number
@@ -161,7 +165,7 @@ export function loadCrawlTask(directory: string, id: string): CrawlTask {
   return { id, directory: root, path: realPath, events }
 }
 
-/** 事件进度(内存态),由 runner 在锁内维护并逐条落盘。 */
+/** 事件进度（内存态）,由 runner 在锁内维护并逐条落盘。 */
 export class CrawlLog {
   readonly id: string
   readonly path: string

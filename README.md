@@ -1,6 +1,6 @@
-# dsh 网页工具与命令行 Agent
+# dsh 网页研究 Agent
 
-在“实验三：dsh 最小 core”上接入网页搜索、网页正文读取和多轮聊天 CLI。沿用 TypeScript 的 Agent、Agent Loop、Session、LLM 和工具接口，运行时不引入第三方依赖。
+基于 TypeScript 的本地网页研究 Agent：包含可扩展的最小 Agent core、网页搜索与正文读取、多轮 CLI、本地多账号界面，以及支持范围限制、恢复和报告导出的公开网站抓取。运行时不引入第三方依赖。
 
 ## 30 秒验证（无需密钥、无需安装依赖）
 
@@ -8,9 +8,11 @@
 
 ```bash
 npm run demo     # 离线演示 web_search → web_fetch → 回答 的完整闭环
-npm test         # 101 项测试全部通过，不调用任何付费 API
+npm test         # 140 项测试：139 通过，Chrome 用例默认跳过；不调用付费 API
 npm run chat     # 命令行多轮聊天（需要 .env 密钥，见下节）
 ```
+
+启用 Chrome 后可运行完整浏览器测试：`DSH_TEST_BROWSER=1 npm test`。本项目的 GitHub Actions 另运行严格类型检查、lint 和默认测试；动态浏览器测试在本机单独验收。
 
 | 核心模块 | 位置 | 作用 |
 | --- | --- | --- |
@@ -19,6 +21,25 @@ npm run chat     # 命令行多轮聊天（需要 .env 密钥，见下节）
 | web_fetch | `src/web/tools.ts` | 抓取工具，SSRF/robots/PDF 防护 |
 | 命令行聊天 | `src/chat.ts` | 多轮对话、`/trace`、会话恢复 |
 | 本地网页版 | `src/local-server.ts` | 可选：多账号登录的浏览器界面 |
+| 网站抓取 | `src/web/crawl/` | 同站范围、分页、可选 Chrome 渲染、任务恢复与四态报告 |
+
+## 架构概览
+
+```mermaid
+flowchart TD
+  UI["CLI / 本地网页"] --> Agent
+  Agent --> Loop["Agent Loop"]
+  Agent --> Registry["Scope / Plugins"]
+  Loop <--> LLM["LLM"]
+  Loop --> Session["会话 JSONL"]
+  Registry --> WebTools["web_search / web_fetch"]
+  WebTools --> PublicWeb["公开网页 / robots / DNS 校验"]
+  CrawlUI["抓取 CLI / 网页"] --> Runner["CrawlRunner"]
+  Runner --> CrawlStore["抓取任务 JSONL"]
+  Runner --> PublicWeb
+  CrawlStore --> CrawlPlugin["crawl_query 插件"]
+  CrawlPlugin --> Loop
+```
 
 作业要求的三件套——dsh 最小形态 agent、web-search / web-fetch 工具、命令行聊天——分别位于上表前四行，均被 `npm test` 覆盖。
 
@@ -49,10 +70,26 @@ TypeScript 风格对齐 [DeepSeek Harness 的官方风格规则](https://github.
 ```bash
 npm ci --legacy-peer-deps  # 仅开发检查需要，省略未使用的 ESLint/Vite peer 工具链
 npm run lint    # 检查风格
+npm run typecheck  # 严格检查 src 与 examples 的 TypeScript
 npm run lint:fix
 ```
 
-`.editorconfig` 提供编辑器基础设置，`.oxlintrc.json` 保存官方风格规则的适用子集；只添加开发依赖，运行和测试仍不需要安装依赖。保留当前命名、模块边界和 Node.js 直接运行 `.ts` 的方式。
+`npm run typecheck` 使用独立的 `tsconfig.typecheck.json`，覆盖应用源码和示例；测试文件由 Node 的测试运行器执行，但不纳入这项静态类型检查。
+
+两种安装路径（锁文件已包含可选依赖 `playwright-core`，无需手动安装）：
+
+```bash
+# 轻量安装：不含浏览器渲染与 lint；基础测试可跑，Chrome 用例跳过
+npm ci --legacy-peer-deps --omit=optional
+npm test
+
+# 完整安装：含 playwright-core 与 lint 工具链，跑全部测试（含真实 Chrome）
+npm ci --legacy-peer-deps
+npm run lint
+DSH_TEST_BROWSER=1 npm test   # 「加载更多」用例必须通过才可交付
+```
+
+注：`npm ci` 需要 `--legacy-peer-deps` 跳过锁文件中 ESLint 相关的 peer 依赖冲突；轻量模式下 Oxlint 缺少原生组件，`npm run lint` 仅在完整安装下可用。运行和测试本身仍零依赖（Node.js 直接运行 `.ts`）。保留当前命名、模块边界和 Node.js 直接运行 `.ts` 的方式。
 
 ## 工作流程
 
@@ -121,6 +158,8 @@ npm run chat
 
 ### 创建账号并登录
 
+本机打开登录页，点「注册账号」，填写账号和自设密码。注册成功会直接登录，历史会话和抓取任务按账号隔离。保留账号 `owner` 由管理员通过命令行创建。
+
 ```bash
 npm run user:add -- owner
 npm run user:add -- classmate
@@ -134,6 +173,8 @@ npm run local
 启动后在浏览器打开 [本地研究助手](http://127.0.0.1:8787)，登录后点击「新建」开始。登录有效期为 8 小时，退出或重启服务后需要重新登录。服务器保存会话历史，并使用同一套模型和搜索配置，为所有账号一次处理一轮问答。API 密钥只由服务端读取。
 
 网页服务只监听 `127.0.0.1:8787`。如果让外部用户访问，在服务器上用 HTTPS 反向代理转发到这个地址，保留目标站点的 Host 并允许流式响应，再将 `DSH_PUBLIC_ORIGIN` 设成浏览器实际访问的 HTTPS 地址，例如 `https://research.example.org`。此模式下只接受该站点的同源写请求，并为登录 Cookie 加上 `Secure`。
+
+HTTPS 代理模式默认关闭自助注册。管理员可设置 `DSH_ALLOW_REGISTRATION=1` 开放注册，注册用户会使用该实例共用的模型和搜索额度。
 
 在会话列表点「删除」，确认后永久删除所选浏览器会话及其工具记录。不会删除其他会话或命令行历史。点「重命名」可以给会话改一个不超过 60 字符的自定义标题；标题保存在会话目录的 `title.txt` 侧车文件里，对话事件格式不变。
 
@@ -181,19 +222,23 @@ npm run local
 
 可以在问题里要求「用两个独立来源核验」，模型会按提示区分已读正文、转载和搜索摘要，并说明证据不足或分歧。
 
-## 站点抓取（静态阶段）
+## 网站抓取
 
-把「抓一个栏目」作为独立任务,由程序控制流程,模型只读结果:
+运行 `npm run local` 并登录，点「网站抓取」，输入公开网站或栏目的网址。页面会显示进度，支持停止、继续、预览和下载 JSON。抓取结果归当前账号。要让助手回答，回到研究会话输入页面显示的「查询抓取任务 <任务ID>」。
+
+动态抓取需要安装 Google Chrome 和随 `npm install` 安装的可选依赖 `playwright-core`。它渲染 JavaScript，读取同源公开资源，支持普通分页链接和带有「加载更多」或「下一页」等名称的按钮。依赖跨域脚本、登录后内容或滚动触发的列表，可能只抓到部分页面。
+
+CLI 也可独立建任务，打开动态抓取需加 `--browser`。
 
 ```bash
-npm run crawl -- https://example.com/news/ --section /news/ --max-pages 30
+npm run crawl -- https://example.com/news/ --section /news/ --max-pages 30 --browser
 npm run crawl -- --report <任务ID>    # 四态报告:已抓/跳过(带原因)/失败(带错误码)
 npm run crawl -- --resume <任务ID>    # 中断后继续,已抓的不重抓
 ```
 
-- 任务记录在 `~/.dsh-web-agent/crawls/<任务ID>/task.jsonl`,每页一条事件,逐页落盘;运行期间持有文件锁。
-- 链接发现做归一化(去 utm/hash)、范围限定(同 host + 路径前缀)、canonical 去重、分页(「下一页」/`rel=next`)识别;每条详情页记录发现它的列表页,便于查漏。
+- CLI 任务记录在 `~/.dsh-web-agent/crawls/<任务ID>/task.jsonl`，逐页落盘，运行期间持有文件锁。
+- 链接发现做归一化(去 utm/hash)、范围限定(同 host,`--section`/表单留空时为同主机全站)、canonical 去重、分页(「下一页」/`rel=next`)识别;每条详情页记录发现它的列表页,便于查漏。
 - 抓取遵守 robots.txt、公网地址校验(与 `web_fetch` 同一规则)、同站限速、页数/时限预算。
 - 结构化提取:标题、正文、栏目(面包屑)、日期、表格、附件链接。
-- 静态阶段边界:由 JavaScript 动态加载的列表/正文会记为 `skipped(js_required)`(跳过原因里可见),浏览器渲染是下一阶段。
-- 在 `npm run chat` 中输入「查询抓取任务 <任务ID>，总结已读页面并附原文链接」，助手会通过 `crawl_query` 读取已有结果。抓取任务由用户通过 `npm run crawl` 创建和控制。
+- 在 `npm run chat` 中同样可按 ID 查询通过 CLI 创建的任务并要求附原文链接。
+- 如果本机代理的 DNS 只返回 `198.18.0.0/15`，可用 `DSH_DOH_FALLBACK=1 npm run local` 启动，或在项目 `.env` 中设置 `DSH_DOH_FALLBACK=1` 后重启。此模式只在命中该地址段时把域名发给 Cloudflare 的 HTTPS DNS，解析结果仍需全部通过公网校验。聊天里的网页读取、网页抓取和 CLI 抓取共用此设置。

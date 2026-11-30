@@ -1,6 +1,6 @@
 import { lookup } from 'node:dns/promises'
 import { addAbortListener } from 'node:events'
-import { request as httpRequest } from 'node:http'
+import { request as httpRequest, type RequestOptions } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { BlockList, isIP } from 'node:net'
 import { ToolExecutionError } from '../core/tools/execution-error.ts'
@@ -34,23 +34,23 @@ function allowsFakeIp(): boolean {
 const fakeIpRange = new BlockList()
 fakeIpRange.addSubnet('198.18.0.0', 15, 'ipv4')
 
-export function isPublicAddress(address: string): boolean {
+export function isPublicAddress(address: string, allowFakeIp = allowsFakeIp()): boolean {
   const family = isIP(address)
   if (family === 4) {
-    if (allowsFakeIp() && fakeIpRange.check(address, 'ipv4')) return true
+    if (allowFakeIp && fakeIpRange.check(address, 'ipv4')) return true
     return !blocked.check(address, 'ipv4')
   }
   return family === 6 && globalV6.check(address, 'ipv6') && !blocked.check(address, 'ipv6')
 }
 
-export function publicUrl(value: unknown): URL {
+export function publicUrl(value: unknown, allowFakeIp = allowsFakeIp()): URL {
   if (typeof value !== 'string' || value.length > 2048) throw new Error('URL 必须是长度不超过 2048 的字符串')
   const url = new URL(value)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port) {
     throw new Error('只允许不带凭据的 http/https 标准端口 URL')
   }
   const hostname = url.hostname.replace(/^\[|\]$/g, '')
-  if (hostname === 'localhost' || hostname.endsWith('.localhost') || (isIP(hostname) && !isPublicAddress(hostname))) {
+  if (hostname === 'localhost' || hostname.endsWith('.localhost') || (isIP(hostname) && !isPublicAddress(hostname, allowFakeIp))) {
     throw new Error('禁止抓取本机、内网或保留地址')
   }
   url.hash = ''
@@ -66,8 +66,8 @@ export interface PageResponse {
   pdf?: Buffer
 }
 
-export async function readPublicPage(value: string, signal: AbortSignal): Promise<PageResponse> {
-  const url = publicUrl(value)
+export async function readPublicPage(value: string, signal: AbortSignal, allowFakeIp = allowsFakeIp()): Promise<PageResponse> {
+  const url = publicUrl(value, allowFakeIp)
   signal.throwIfAborted()
   const hostname = url.hostname.replace(/^\[|\]$/g, '')
   let listener: ReturnType<typeof addAbortListener> | undefined
@@ -78,19 +78,24 @@ export async function readPublicPage(value: string, signal: AbortSignal): Promis
   try { addresses = await Promise.race([lookup(hostname, { all: true }), aborted]) }
   finally { listener?.[Symbol.dispose]() }
   signal.throwIfAborted()
-  if (!addresses.length || addresses.some(({ address }) => !isPublicAddress(address))) {
+  const usePublicDns = process.env.DSH_DOH_FALLBACK === '1' && hostname.includes('.') && !isIP(hostname) &&
+    addresses.length > 0 && addresses.every(({ address, family }) => family === 4 && fakeIpRange.check(address, 'ipv4'))
+  if (usePublicDns) addresses = await resolvePublicDns(hostname, signal)
+  if (!addresses.length || addresses.some(({ address, family }) =>
+    isIP(address) !== family || !isPublicAddress(address, !usePublicDns && allowFakeIp))) {
     throw new ToolExecutionError('address_blocked', 'DNS 解析包含非公网地址，已拒绝请求')
   }
   const address = addresses.find(item => item.family === 4) ?? addresses[0]
   const response = await new Promise<PageResponse & { location?: string }>((resolve, reject) => {
     // Pin the validated address so a second DNS lookup cannot redirect the connection to an internal host.
-    const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, {
+    const requestOptions = {
       signal,
       agent: false,
       autoSelectFamily: false,
       lookup: (_host, _options, callback) => callback(null, address.address, address.family),
       headers: { 'User-Agent': 'dsh-web-agent/1.0', Accept: 'text/html,text/plain,application/xhtml+xml,application/pdf', 'Accept-Encoding': 'identity' },
-    }, (incoming) => {
+    } satisfies RequestOptions & { autoSelectFamily: false }
+    const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, requestOptions, (incoming) => {
       const status = incoming.statusCode ?? 0
       if (status >= 300 && status < 400 && incoming.headers.location) {
         incoming.destroy()
@@ -133,11 +138,36 @@ export async function readPublicPage(value: string, signal: AbortSignal): Promis
   if (!response.location) return response
   // Return the target without visiting it; web_fetch must check its robots policy first.
   let target: URL
-  try { target = publicUrl(new URL(response.location, url).href) }
+  try { target = publicUrl(new URL(response.location, url).href, allowFakeIp) }
   catch (error) {
     throw new ToolExecutionError('redirect_blocked', `跳转目标${error instanceof Error ? error.message : '无效'}`)
   }
   return { ...response, url: target.href }
+}
+
+async function resolvePublicDns(hostname: string, signal: AbortSignal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)])
+  try {
+    const results = await Promise.all(([['A', 1, 4], ['AAAA', 28, 6]] as const).map(async ([type, id, family]) => {
+      const endpoint = new URL('https://1.1.1.1/dns-query')
+      endpoint.searchParams.set('name', hostname)
+      endpoint.searchParams.set('type', type)
+      const response = await fetch(endpoint, {
+        headers: { Accept: 'application/dns-json' }, redirect: 'error', signal: deadline,
+      })
+      const result = await readJsonResponse(response, 16_384) as { Status?: number; TC?: boolean; Answer?: unknown }
+      if (result?.Status !== 0 || result.TC === true || (result.Answer !== undefined && !Array.isArray(result.Answer))) {
+        throw new Error('DNS 查询未返回有效应答')
+      }
+      return (result.Answer ?? []).flatMap(record => record?.type === id
+        ? [{ family, address: typeof record.data === 'string' ? record.data : '' }] : [])
+    }))
+    signal.throwIfAborted()
+    return results.flat()
+  } catch {
+    signal.throwIfAborted()
+    throw new ToolExecutionError('public_dns_unavailable', '系统 DNS 返回代理保留地址，备用公网 DNS 未能完成查询')
+  }
 }
 
 export async function readJsonResponse(response: Response, maxBytes = 1_000_000): Promise<unknown> {

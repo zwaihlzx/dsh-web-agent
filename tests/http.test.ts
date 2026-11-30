@@ -20,7 +20,11 @@ function mockNetwork(t: TestContext) {
     signal: undefined as AbortSignal | undefined,
   }
   t.mock.method(dns, 'lookup', async () => network.addresses)
-  const request = (url: URL, options: http.RequestOptions, receive: (response: http.IncomingMessage) => void) => {
+  const request = (
+    url: URL,
+    options: http.RequestOptions & { autoSelectFamily?: boolean },
+    receive: (response: http.IncomingMessage) => void,
+  ) => {
     network.requests++
     network.signal = options.signal
     assert.equal(url.hostname, 'fixture.invalid')
@@ -74,6 +78,49 @@ test('公网传输：DNS 没有地址或混入私网地址时，在发请求前�
     await assert.rejects(readPublicPage('https://fixture.invalid/', new AbortController().signal), /DNS/)
   }
   assert.equal(network.requests, 0)
+})
+
+test('公网传输：可选 HTTPS DNS 只回退代理地址，仍拒绝非公网结果', async (t) => {
+  const network = mockNetwork(t)
+  const previous = process.env.DSH_DOH_FALLBACK
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_DOH_FALLBACK
+    else process.env.DSH_DOH_FALLBACK = previous
+  })
+  delete process.env.DSH_DOH_FALLBACK
+  const queries: string[] = []
+  let ipv6 = '2606:4700:4700::1111'
+  t.mock.method(globalThis, 'fetch', async (input: URL, options: RequestInit) => {
+    assert.equal(input.origin, 'https://1.1.1.1')
+    assert.equal(input.searchParams.get('name'), 'fixture.invalid')
+    assert.equal(options.redirect, 'error')
+    const type = input.searchParams.get('type')!
+    queries.push(type)
+    return Response.json({
+      Status: 0,
+      Answer: [{ type: 5, data: 'alias.fixture.invalid.' },
+        type === 'A' ? { type: 1, data: '8.8.8.8' } : { type: 28, data: ipv6 }],
+    })
+  })
+
+  const url = 'https://fixture.invalid/docs'
+  const signal = new AbortController().signal
+  network.addresses = [{ address: '198.18.1.2', family: 4 }]
+  await assert.rejects(readPublicPage(url, signal, false), /DNS/)
+  assert.deepEqual(queries, [])
+
+  process.env.DSH_DOH_FALLBACK = '1'
+  assert.equal((await readPublicPage(url, signal, false)).text, '正文')
+  assert.deepEqual(queries.sort(), ['A', 'AAAA'])
+  assert.equal(network.requests, 1)
+  ipv6 = '::1'
+  await assert.rejects(readPublicPage(url, signal, false), /DNS/)
+  assert.equal(network.requests, 1)
+
+  network.addresses.push({ address: '127.0.0.1', family: 4 })
+  await assert.rejects(readPublicPage(url, signal, false), /DNS/)
+  assert.equal(queries.length, 4)
+  assert.equal(network.requests, 1)
 })
 
 test('公网传输：声明超大或实际流式读取超过 1 MB 时停止', async (t) => {

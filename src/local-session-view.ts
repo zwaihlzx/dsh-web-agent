@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import type { SessionEvent } from './core/types.ts'
 import type { SessionRecord } from './core/session/store.ts'
 import { collectToolTraces, type ToolTrace } from './core/session/trace.ts'
 import { publicUrl } from './web/http.ts'
@@ -26,6 +27,7 @@ const readIssueMessages: Record<string, string> = {
   redirect_blocked: '网页跳转到了不允许读取的地址（网站规则禁止或不是公网地址），已停止读取。可以手动打开原文。',
   redirect_limit: '网页连续跳转次数过多，已停止读取。可以手动打开原文，或换一个链接。',
   address_blocked: '这个地址指向非公网地址，助手不会读取。请换一个公开来源。',
+  public_dns_unavailable: '本机 DNS 返回代理保留地址，备用公网 DNS 暂时无法查询。可以稍后重试或手动打开原文。',
   site_blocked: '网站不允许助手读取这份资料。可以手动打开原文，或换一个公开来源。',
   site_rules_unavailable: '无法确认网站是否允许读取。可以手动打开原文，或换一个公开来源。',
   source_not_found: '这个地址上的资料不存在或已移除。请核对链接，或换一个来源。',
@@ -133,6 +135,15 @@ function collectSources(traces: readonly ToolTrace[], aliases = confirmedRedirec
           title: typeof item.title === 'string' ? item.title : '', excerpt: typeof item.snippet === 'string' ? item.snippet : '' })
       }
     }
+    if (name === 'crawl_query' && trace.status === 'done' && trace.output) {
+      let result
+      try { result = JSON.parse(trace.output) } catch { continue }
+      if (!Array.isArray(result?.sources)) continue
+      for (const item of result.sources) {
+        if (typeof item?.url !== 'string' || typeof item.text !== 'string' || !item.text.trim()) continue
+        add({ url: item.url, kind: 'html', status: 'read', title: typeof item.title === 'string' ? item.title : '', excerpt: item.text })
+      }
+    }
     const result = fetchResult(trace)
     if (result) {
       const text = result.text as string
@@ -153,6 +164,16 @@ function citation({ url, status, pages, aliases }: Source, earlier = false) {
   return { url, status, pages, aliases, ...(earlier ? { earlier: true } : {}) }
 }
 
+type SessionMessage = {
+  id: string
+  createdAt: string
+  role: 'user' | 'assistant'
+  content: string
+  citations: ReturnType<typeof citation>[]
+  failed?: boolean
+  truncated?: boolean
+}
+
 // Earlier reads stay citable in follow-ups; snippets, failures and later turns never become evidence.
 function turnCitations(current: readonly ToolTrace[], earlier: readonly ToolTrace[]) {
   const aliases = confirmedRedirects([...earlier, ...current])
@@ -163,7 +184,7 @@ function turnCitations(current: readonly ToolTrace[], earlier: readonly ToolTrac
   return [...citations.values()]
 }
 
-export function turnReadCount(events: SessionRecord['events']): number {
+export function turnReadCount(events: readonly SessionEvent[]): number {
   const turnId = events.findLast(event => event.payload.type === 'turn/start')?.payload
   if (turnId?.type !== 'turn/start') return 0
   const traces = collectToolTraces(events).filter(trace => trace.turnId === turnId.turnId)
@@ -174,7 +195,7 @@ export async function sessionView(record: SessionRecord) {
   const traces = collectToolTraces(record.events)
   const byTurn = Map.groupBy(traces, trace => trace.turnId)
   const earlier: ToolTrace[] = []
-  const messages = record.events.flatMap(({ seq, time, payload }) => {
+  const messages: SessionMessage[] = record.events.flatMap(({ seq, time, payload }): SessionMessage[] => {
     const meta = { id: String(seq), createdAt: time }
     if (payload.type === 'turn/start') return [{ ...meta, role: 'user', content: payload.input, citations: [] }]
     if (payload.type === 'turn/error') {

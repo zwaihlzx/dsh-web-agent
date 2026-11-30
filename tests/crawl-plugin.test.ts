@@ -46,14 +46,14 @@ test('crawl_query 返回四态汇总、正文截断、附件与失败原因', (t
   assert.match(result, /已抓 1 · 跳过 1 · 失败 1/)
   assert.match(result, /文章一/)
   assert.match(result, /URL:https:\/\/example\.com\/news\/1/)
-  assert.match(result, /栏目:通知公告 · 日期:2026-11-20/)
+  assert.match(result, /栏目：通知公告 · 日期：2026-11-20/)
   assert.match(result, /已截断/)
-  assert.match(result, /附件:https:\/\/example\.com\/f\.pdf/)
+  assert.match(result, /附件：https:\/\/example\.com\/f\.pdf/)
   assert.match(result, /\[js_required\] https:\/\/example\.com\/news\/2/)
   assert.match(result, /\[read_timeout\] https:\/\/example\.com\/news\/3:读取超时/)
 })
 
-test('不存在的任务返回可读错误;参数校验拒绝非法 ID', async (t) => {
+test('不存在的任务返回可读错误；参数校验拒绝非法 ID', async (t) => {
   const directory = temporaryDirectory(t)
   assert.match(crawlTaskToolResult('no-such-task', directory), /Error: 抓取任务不存在/)
   // plugin 工具侧的参数校验
@@ -88,7 +88,7 @@ test('插件同时注册工具与提示段', (t) => {
 })
 
 test('真实目录下的任务可被 crawl_query 读取', { timeout: 30_000 }, async (t) => {
-  // 与 Agent 集成:crawl_query 的结果作为工具输出进入对话。
+  // 与 Agent 集成：crawl_query 的结果作为工具输出进入对话。
   const directory = temporaryDirectory(t)
   const id = seedTask(directory)
   const { Agent } = await import('../src/core/index.ts')
@@ -137,7 +137,7 @@ test('命令行聊天可按任务 ID 读取已保存的正文和来源', { timeo
       }
       assert.equal(last.role, 'tool')
       assert.match(last.content, /文章一/)
-      assert.match(last.content, /正文:正文/)
+      assert.match(last.content, /正文：正文/)
       assert(last.content.includes('https://example.com/news/1'))
       return Response.json({ choices: [{ message: { content: '已读文章一，来源 https://example.com/news/1' } }] })
     }

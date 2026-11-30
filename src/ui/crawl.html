@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>网站抓取 · 本地研究助手</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">研</span><h1>网站抓取</h1></div>
+    <a class="source-link" href="/">返回研究会话</a>
+  </header>
+  <main class="crawl-workspace">
+    <section class="crawl-card">
+      <h2>新建任务</h2>
+      <form id="crawl-form" class="crawl-form">
+        <label for="crawl-entry">网站或栏目网址</label>
+        <input id="crawl-entry" name="entry" type="url" placeholder="https://example.org/news/" maxlength="2048" required>
+        <label for="crawl-section">栏目路径（可选）</label>
+        <input id="crawl-section" name="section" placeholder="/news/" maxlength="500">
+        <label for="crawl-limit">详情页上限</label>
+        <input id="crawl-limit" name="maxPages" type="number" value="30" min="1" max="100" required>
+        <label class="crawl-mode"><input name="browser" type="checkbox" checked>用 Chrome 读取动态页面</label>
+        <button class="send-button" type="submit">开始抓取</button>
+      </form>
+    </section>
+    <section class="crawl-card">
+      <h2>任务和结果</h2>
+      <label for="crawl-tasks">选择任务</label>
+      <select id="crawl-tasks"><option value="">暂无任务</option></select>
+      <p id="crawl-status" role="status">正在读取任务…</p>
+      <p id="crawl-error" class="auth-error" role="alert" hidden></p>
+      <div class="crawl-actions">
+        <button id="crawl-stop" class="stop-button" type="button" hidden>停止</button>
+        <button id="crawl-resume" class="new-session-button" type="button" hidden>继续抓取</button>
+        <a id="crawl-download" class="source-link" hidden>下载报告</a>
+      </div>
+      <p id="crawl-query" class="crawl-query" hidden></p>
+      <div id="crawl-pages" class="crawl-pages"></div>
+    </section>
+  </main>
+  <script type="module" src="/crawl.js"></script>
+</body>
+</html>

@@ -51,6 +51,11 @@ function validPayload(value: unknown): value is SessionEventPayload {
   }
 }
 
+function validEvent(value: unknown, expectedSeq: number): value is SessionEvent {
+  return isRecord(value) && value.seq === expectedSeq && typeof value.time === 'string'
+    && !Number.isNaN(Date.parse(value.time)) && validPayload(value.payload)
+}
+
 function invalidRecord(id: string, detail: string): Error {
   return new Error(`损坏的会话记录 ${id}：${detail}`)
 }
@@ -68,10 +73,10 @@ function parseEvents(text: string, id: string): SessionEvent[] {
     } catch {
       throw invalidRecord(id, `第 ${lineNumber} 行不是有效 JSON`)
     }
-    if (!isRecord(value) || value.seq !== lineNumber || typeof value.time !== 'string' || Number.isNaN(Date.parse(value.time)) || !validPayload(value.payload)) {
+    if (!validEvent(value, lineNumber)) {
       throw invalidRecord(id, `第 ${lineNumber} 行的事件结构或序号无效`)
     }
-    return value as SessionEvent
+    return value
   })
 }
 
@@ -143,7 +148,7 @@ function sessionPath(directory: string, id: string): string {
   return path
 }
 
-export function createSessionRecord(directory: string, id = randomUUID()): SessionRecord {
+export function createSessionRecord(directory: string, id: string = randomUUID()): SessionRecord {
   const path = sessionPath(directory, id)
   mkdirSync(resolve(directory), { recursive: true, mode: 0o700 })
   mkdirSync(dirname(path), { mode: 0o700 })

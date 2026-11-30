@@ -121,6 +121,38 @@ test('登录保护会话，账号之间隔离读写和停止操作，退出立�
   }
 })
 
+test('自助注册后自动登录，禁止覆盖账号和访问 owner 历史', { timeout: 5000 }, async (t) => {
+  const directory = join(await temporaryDirectory(t), 'browser-sessions')
+  const original = createSessionRecord(directory, 'owner-history')
+  const server = await start(directory, { async complete() { assert.fail('账号操作无需调用模型') } })
+  t.after(server.close)
+  const password = '本地注册示例密码 with spaces 2026, and 45 chars'
+  const register = (username: string, password: string, origin = server.origin) => fetch(server.origin + '/api/auth/register', {
+    method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+  assert.match(await (await fetch(server.origin + '/login')).text(), /id="register-link" class=/)
+  assert.match(await (await fetch(server.origin + '/register')).text(), /注册并登录/)
+  assert.equal((await register('visitor', password, 'https://example.org')).status, 403)
+  assert.equal((await register('owner', password)).status, 400)
+  assert.equal((await register('../outside', password)).status, 400)
+  assert.equal((await register('visitor', 'short')).status, 400)
+  const attempts = await Promise.all([register('visitor', password), register('visitor', password)])
+  assert.deepEqual(attempts.map(attempt => attempt.status).sort(), [201, 409])
+  const created = attempts.find(attempt => attempt.status === 201)!
+  assert.deepEqual(await created.json(), { username: 'visitor' })
+  const cookie = created.headers.get('set-cookie')!.split(';')[0]
+  const asNewUser = (path: string) => fetch(server.origin + path, { headers: { Cookie: cookie } })
+  assert.deepEqual(await (await asNewUser('/api/auth/me')).json(), { username: 'visitor' })
+  assert.deepEqual(await (await asNewUser(sessionsPath)).json(), [])
+  assert.equal((await asNewUser(sessionsPath + '/' + original.id)).status, 404)
+  assert.equal((await register('visitor', 'replacement password')).status, 409)
+  assert.equal((await server.login('visitor', 'replacement password')).status, 401)
+  assert.equal((await server.login('visitor', password)).status, 200)
+  assert.equal((await readFile(join(directory + '-accounts', 'visitor.json'), 'utf8')).includes(password), false)
+})
+
 test('HTTPS 代理模式验证站点来源并使用 Secure 登录 Cookie', async (t) => {
   const directory = join(await temporaryDirectory(t), 'browser-sessions')
   const password = addAccount(directory, 'owner')
@@ -130,10 +162,9 @@ test('HTTPS 代理模式验证站点来源并使用 Secure 登录 Cookie', async
   const server = createLocalServer({ ...config, publicOrigin }, directory)
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  const call = (path: string, method: string, headers: Record<string, string>, body?: string) =>
+  const call = (path: string, method: string, headers: Record<string, string>, body?: string, listener = server) =>
     new Promise<{ status: number | undefined; cookie: string | undefined; location: string | undefined }>((resolve, reject) => {
-      const client = request(base + path, { method, headers }, (response) => {
+      const client = request({ host: '127.0.0.1', port: (listener.address() as AddressInfo).port, path, method, headers }, (response) => {
         response.resume()
         resolve({ status: response.statusCode, cookie: response.headers['set-cookie']?.[0], location: response.headers.location })
       })
@@ -150,6 +181,15 @@ test('HTTPS 代理模式验证站点来源并使用 Secure 登录 Cookie', async
   const accepted = await call('/api/auth/login', 'POST', { ...headers, Origin: publicOrigin }, body)
   assert.equal(accepted.status, 200)
   assert.match(accepted.cookie!, /; Secure$/)
+  const registration = JSON.stringify({ username: 'guest', password: 'valid long password' })
+  assert.equal((await call('/register', 'GET', { Host: host })).location, '/login')
+  assert.equal((await call('/api/auth/register', 'POST', { ...headers, Origin: publicOrigin }, registration)).status, 404)
+  const enabled = createLocalServer({ ...config, publicOrigin, allowRegistration: true }, directory)
+  await new Promise<void>(resolve => enabled.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise<void>(resolve => enabled.close(() => resolve())))
+  const registered = await call('/api/auth/register', 'POST', { ...headers, Origin: publicOrigin }, registration, enabled)
+  assert.equal(registered.status, 201)
+  assert.match(registered.cookie!, /; Secure$/)
 })
 
 test('删除只移除指定会话，拒绝无来源、跨来源和符号链接', { timeout: 5000 }, async (t) => {

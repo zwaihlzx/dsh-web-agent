@@ -28,6 +28,12 @@ export async function login(username, password) {
   return account
 }
 
+export async function register(username, password) {
+  const account = await call('/api/auth/register', 'POST', { username, password })
+  accountChanges.postMessage('login')
+  return account
+}
+
 export async function logout() {
   await call('/api/auth/logout', 'POST')
   accountChanges.postMessage('logout')
@@ -63,6 +69,10 @@ export function sendMessage(id, question) {
 
 export function stopMessage(id) {
   return call(`${sessions}/${encodeURIComponent(id)}/messages/stop`, 'POST')
+}
+
+export function crawlRequest(path = '', method = 'GET', body) {
+  return call('/api/crawls' + path, method, body)
 }
 
 export async function streamMessage(id, question, onEvent) {

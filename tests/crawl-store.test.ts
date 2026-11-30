@@ -25,7 +25,7 @@ const fetched = (url: string, foundFrom?: string): FetchedPage => ({
 
 const skipped = (url: string, reason: SkippedPage['reason']): SkippedPage => ({ url, status: 'skipped', reason })
 
-test('创建任务并逐条追加事件,恢复后校验完整', (t) => {
+test('创建任务并逐条追加事件，恢复后校验完整', (t) => {
   const directory = temporaryDirectory(t)
   const task = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })
   const log = new CrawlLog(task)
@@ -42,7 +42,7 @@ test('创建任务并逐条追加事件,恢复后校验完整', (t) => {
   assert.equal(result.type === 'page/result' ? result.record.content.title : undefined, '标题')
 })
 
-test('损坏的记录被拒绝:空行、坏 JSON、seq 不连续、非 task/start 开头', (t) => {
+test('损坏的记录被拒绝：空行、坏 JSON、seq 不连续、非 task/start 开头', (t) => {
   const directory = temporaryDirectory(t)
   const task = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })
   const good = readFileSync(task.path, 'utf8')
@@ -53,15 +53,15 @@ test('损坏的记录被拒绝:空行、坏 JSON、seq 不连续、非 task/star
   assert.throws(() => loadCrawlTask(directory, task.id), /不是有效 JSON/)
   writeFileSync(task.path, good + JSON.stringify({ seq: 99, time: '2026-11-26T00:00:00.000Z', payload: { type: 'page/discovered', url: 'x' } }) + '\n')
   assert.throws(() => loadCrawlTask(directory, task.id), /序号无效/)
-  // 清空后只有一个 page 事件:缺少 task/start
+  // 清空后只有一个 page 事件：缺少 task/start
   writeFileSync(task.path, JSON.stringify({ seq: 1, time: '2026-11-26T00:00:00.000Z', payload: { type: 'page/discovered', url: 'x' } }) + '\n')
   assert.throws(() => loadCrawlTask(directory, task.id), /缺少 task\/start/)
-  // 恢复原文件,继续可用
+  // 恢复原文件，继续可用
   writeFileSync(task.path, good)
   assert.doesNotThrow(() => loadCrawlTask(directory, task.id))
 })
 
-test('task/end 之后不允许追加事件,防止完成后继续写入', (t) => {
+test('task/end 之后不允许追加事件，防止完成后继续写入', (t) => {
   const directory = temporaryDirectory(t)
   const task = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })
   const log = new CrawlLog(task)
@@ -71,7 +71,7 @@ test('task/end 之后不允许追加事件,防止完成后继续写入', (t) => 
   assert.throws(() => loadCrawlTask(directory, task.id), /task\/end 之后仍有事件/)
 })
 
-test('文件锁互斥:运行期间外部无法加锁,解锁后可以', (t) => {
+test('文件锁互斥：运行期间外部无法加锁，解锁后可以', (t) => {
   const directory = temporaryDirectory(t)
   const task = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })
   const unlock = lockCrawlTask(directory, task.id)
@@ -82,7 +82,7 @@ test('文件锁互斥:运行期间外部无法加锁,解锁后可以', (t) => {
   assert.doesNotThrow(() => loadCrawlTask(directory, task.id))
 })
 
-test('跳过页记录原因,删除任务清理目录', (t) => {
+test('跳过页记录原因，删除任务清理目录', (t) => {
   const directory = temporaryDirectory(t)
   const task = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })
   const log = new CrawlLog(task)
@@ -94,7 +94,7 @@ test('跳过页记录原因,删除任务清理目录', (t) => {
 
   deleteCrawlTask(directory, task.id)
   assert.throws(() => loadCrawlTask(directory, task.id), /不存在/)
-  // 未结束的任务也可删除(用户显式放弃)
+  // 未结束的任务也可删除（用户显式放弃）
   const task2 = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })
   deleteCrawlTask(directory, task2.id)
   assert.throws(() => loadCrawlTask(directory, task2.id), /不存在/)

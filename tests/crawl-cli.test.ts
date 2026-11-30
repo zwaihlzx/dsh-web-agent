@@ -18,7 +18,7 @@ function temporaryDirectory(t: TestContext): string {
   return directory
 }
 
-/** 构造一份已完成的任务记录,供 report 测试使用。 */
+/** 构造一份已完成的任务记录，供 report 测试使用。 */
 function seedTask(directory: string): string {
   const scope = { entry: 'https://example.com/news/', includePrefixes: ['/news/'], excludePrefixes: [] }
   const budget = { maxPages: 5, maxDurationMs: 60_000, requestDelayMs: 1 }
@@ -54,11 +54,11 @@ test('报告输出四态汇总、来源链、跳过原因与失败错误码', (t
   }
   const text = lines.join('\n')
   assert.match(text, /已抓 1 · 跳过 1 · 失败 1/)
-  assert.match(text, /发现自:https:\/\/example.com\/news\//)
+  assert.match(text, /发现自：https:\/\/example.com\/news\//)
   assert.match(text, /\[duplicate\] https:\/\/example.com\/news\//)
   assert.match(text, /\[read_timeout\] https:\/\/example.com\/news\/2/)
-  assert.match(text, /附件:https:\/\/example.com\/f\.pdf/)
-  assert.match(text, /队列清空\(完成\)/)
+  assert.match(text, /附件：https:\/\/example.com\/f\.pdf/)
+  assert.match(text, /队列清空（完成）/)
 })
 
 test('CLI 帮助与错误参数处理', { timeout: 10_000 }, async () => {
@@ -66,7 +66,7 @@ test('CLI 帮助与错误参数处理', { timeout: 10_000 }, async () => {
   assert.match(help.stdout, /--section/)
   assert.match(help.stdout, /--report/)
   await assert.rejects(run('node', ['src/crawl-cli.ts', '--bogus'], { cwd: process.cwd() }), /未知参数/)
-  // 无参数:打印用法并以非零退出(execFile 按非零退出码判定为错误)。
+  // 无参数：打印用法并以非零退出（execFile 按非零退出码判定为错误）。
   await assert.rejects(run('node', ['src/crawl-cli.ts'], { cwd: process.cwd() }))
 })
 

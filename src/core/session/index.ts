@@ -5,7 +5,7 @@ export class Session {
   readonly id: string
   private readonly events: SessionEvent[] = []
 
-  constructor(id = randomUUID(), events: readonly SessionEvent[] = []) {
+  constructor(id: string = randomUUID(), events: readonly SessionEvent[] = []) {
     this.id = id
     this.events.push(...events.map(event => structuredClone(event)))
   }

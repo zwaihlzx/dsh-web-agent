@@ -1,22 +1,24 @@
 import type { URL } from 'node:url'
 
-/** 抓取范围:任务允许访问的站点与栏目边界。 */
+/** 抓取范围：任务允许访问的站点与栏目边界。 */
 export interface CrawlScopeSpec {
-  /** 入口地址(首页或栏目首页),必须是公网 http/https URL。 */
+  /** 入口地址（首页或栏目首页）,必须是公网 http/https URL。 */
   entry: string
-  /** 允许抓取的栏目路径前缀;为空时默认限定在入口 URL 的目录内。 */
+  /** 允许抓取的栏目路径前缀；为空时默认限定在入口 URL 的目录内。 */
   includePrefixes: string[]
-  /** 明确排除的路径前缀,优先级高于 include。 */
+  /** 明确排除的路径前缀，优先级高于 include。 */
   excludePrefixes: string[]
+  /** 通过隔离的 Chrome 渲染 JavaScript 并尝试动态翻页。 */
+  browser?: boolean
 }
 
-/** 运行预算:任一触顶即停止,已抓内容不受影响。 */
+/** 运行预算：任一触顶即停止，已抓内容不受影响。 */
 export interface CrawlBudget {
   /** 详情页最多抓取数。 */
   maxPages: number
-  /** 任务总时限(毫秒)。 */
+  /** 任务总时限（毫秒）。 */
   maxDurationMs: number
-  /** 同一 host 相邻请求的最小间隔(毫秒),同时受 robots Crawl-delay 约束,取较大者。 */
+  /** 同一 host 相邻请求的最小间隔（毫秒）,同时受 robots Crawl-delay 约束，取较大者。 */
   requestDelayMs: number
 }
 
@@ -29,26 +31,30 @@ export const crawlDefaults: CrawlBudget = {
 /** 页面四态。 */
 export type PageStatus = 'discovered' | 'fetched' | 'skipped' | 'failed'
 
-/** 跳过原因(验收时“为什么漏”的答案来源)。 */
+/** 跳过原因（验收时“为什么漏”的答案来源）。 */
 export type SkipReason =
   | 'robots_disallow'
+  | 'site_rules_unavailable'
   | 'address_blocked'
   | 'out_of_scope'
   | 'duplicate'
   | 'js_required'
+  | 'navigation_page'
   | 'budget_exceeded'
 
 /** 结构化提取结果。 */
 export interface PageContent {
   title: string
   text: string
-  /** 页面声明的栏目(面包屑或路径推断)。 */
+  /** 提取来源页的最终 URL；详情判定用查询参数识别聚合页。 */
+  sourceUrl?: string
+  /** 页面声明的栏目（面包屑或路径推断）。 */
   section: string
-  /** 页面日期(发布/更新),无法识别时缺省。 */
+  /** 页面日期（发布/更新）,无法识别时缺省。 */
   publishedAt?: string
-  /** 表格:每行为单元格数组,保留原始结构。 */
+  /** 表格：每行为单元格数组，保留原始结构。 */
   tables: string[][]
-  /** 附件链接(绝对 URL)。 */
+  /** 附件链接（绝对 URL）。 */
   attachments: string[]
 }
 
@@ -72,7 +78,7 @@ export interface SkippedPage extends DiscoveredPage {
 
 export interface FailedPage extends DiscoveredPage {
   status: 'failed'
-  /** 失败错误码,沿用 web_fetch 的体系(read_timeout/site_blocked 等)。 */
+  /** 失败错误码，沿用 web_fetch 的体系（read_timeout/site_blocked 等）。 */
   code: string
   error: string
 }
@@ -80,11 +86,11 @@ export interface FailedPage extends DiscoveredPage {
 export type PageRecord = FetchedPage | SkippedPage | FailedPage
 
 /**
- * 任务事件(JSONL 每行一个):
- * - task/start    任务创建,含范围与预算
- * - page/discovered 发现新页面(仅记录,未抓取)
+ * 任务事件（JSONL 每行一个）:
+ * - task/start    任务创建，含范围与预算
+ * - page/discovered 发现新页面（仅记录，未抓取）
  * - page/result   页面终态(fetched/skipped/failed)
- * - task/end      任务停止(完成或预算触顶)
+ * - task/end      任务停止（完成或预算触顶）
  */
 export type CrawlEventPayload =
   | { type: 'task/start'; entry: string; scope: CrawlScopeSpec; budget: CrawlBudget }
@@ -107,16 +113,16 @@ export interface CrawlEvent {
 
 export interface CrawlTask {
   id: string
-  /** 任务根目录(创建时传入的 directory,锁与恢复都用它)。 */
+  /** 任务根目录（创建时传入的 directory,锁与恢复都用它）。 */
   directory: string
   path: string
   events: CrawlEvent[]
 }
 
-/** 归一化后的链接信息,由 discover 模块产出。 */
+/** 归一化后的链接信息，由 discover 模块产出。 */
 export interface NormalizedLink {
   url: string
-  /** 归一化前的原始 URL(仅用于发现记录)。 */
+  /** 归一化前的原始 URL（仅用于发现记录）。 */
   raw: string
 }
 

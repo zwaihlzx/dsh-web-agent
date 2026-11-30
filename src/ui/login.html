@@ -8,19 +8,34 @@
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body class="login-page">
-  <main class="login-card">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">研</span>
-      <h1>本地研究助手</h1>
-    </div>
-    <form id="login-form" method="post" action="/login">
-      <label for="username">账号</label>
-      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
-      <label for="password">密码</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" maxlength="32" required>
-      <p id="login-error" class="auth-error" role="alert" hidden></p>
-      <button class="send-button" type="submit" disabled>登录</button>
-    </form>
+  <main class="auth-layout">
+    <aside class="auth-intro" aria-label="本地研究助手简介">
+      <div class="auth-brand">
+        <span class="brand-mark" aria-hidden="true">研</span>
+        <span>本地研究助手</span>
+      </div>
+      <h2>网站抓取<br>与资料研究</h2>
+      <p>整理公开网站的正文、表格和附件，沿着原文链接核对来源。</p>
+    </aside>
+    <section class="login-card" aria-labelledby="auth-title">
+      <header class="auth-heading">
+        <h1 id="auth-title">登录</h1>
+        <p>继续你的研究会话和网站抓取任务。</p>
+      </header>
+      <form id="login-form" method="post" action="/login">
+        <div class="auth-field">
+          <label for="username">账号</label>
+          <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+        </div>
+        <div class="auth-field">
+          <label for="password">密码</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+        </div>
+        <p id="login-error" class="auth-error" role="alert" hidden></p>
+        <button class="send-button" type="submit" disabled>登录</button>
+        <a id="register-link" hidden class="auth-link" href="/register">注册账号</a>
+      </form>
+    </section>
   </main>
   <script type="module" src="./login.js"></script>
 </body>
