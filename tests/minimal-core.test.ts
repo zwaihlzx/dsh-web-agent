@@ -48,20 +48,6 @@ class CrawlerScriptedLlm implements Llm {
   }
 }
 
-class FixedCallLlm implements Llm {
-  private readonly name: string
-
-  constructor(name: string) {
-    this.name = name
-  }
-
-  async complete(): Promise<ModelReply> {
-    return {
-      toolCalls: [{ id: `call-${this.name}`, name: this.name, arguments: {} }],
-    }
-  }
-}
-
 test('Agent 完成抓取、提取链接并写入会话事件', async () => {
   const html = `
     <html><body>
@@ -135,12 +121,26 @@ test('未知工具作为可观察错误返回给模型', async () => {
   assert(agent.session.snapshot().some(event => event.payload.type === 'tool/error'))
 })
 
-test('超过最大步骤数时终止并记录 turn/error', async () => {
-  const agent = new Agent({ llm: new FixedCallLlm('missing_tool'), tools: [], maxSteps: 1 })
+test('最后一步移除工具，只生成最终回答', async () => {
+  const toolCounts: number[] = []
+  let calls = 0
+  const echo = {
+    name: 'echo', description: '回显', parameters: { type: 'object' as const, properties: {} },
+    async execute() { return 'ok' },
+  }
+  const llm: Llm = {
+    async complete(input) {
+      calls++
+      toolCounts.push(input.tools.length)
+      return calls === 1
+        ? { toolCalls: [{ id: 'echo-1', name: 'echo', arguments: {} }] }
+        : { content: '最终回答' }
+    },
+  }
+  const agent = new Agent({ llm, tools: [echo], maxSteps: 2 })
 
-  await assert.rejects(agent.run('循环调用'), /超过最大步骤数 1/)
-  const events = agent.session.snapshot()
-  assert.equal(events.at(-1)?.payload.type, 'turn/error')
+  assert.equal(await agent.run('先调用工具再收尾'), '最终回答')
+  assert.deepEqual(toolCounts, [1, 0])
 })
 
 test('工具输出超过上限时被截断', async () => {

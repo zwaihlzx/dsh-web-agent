@@ -53,6 +53,31 @@ test('crawl_query 返回四态汇总、正文截断、附件与失败原因', (t
   assert.match(result, /\[read_timeout\] https:\/\/example\.com\/news\/3:读取超时/)
 })
 
+test('crawl_query 引用实际读取地址，不跟随 canonical', (t) => {
+  const directory = temporaryDirectory(t)
+  const scope = { entry: 'https://example.com/news/', includePrefixes: ['/news/'], excludePrefixes: [] }
+  const budget = { maxPages: 5, maxDurationMs: 60_000, requestDelayMs: 1 }
+  const task = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })
+  const log = new CrawlLog(task)
+  const copy = 'https://example.com/news/copy'
+  const real = 'https://example.com/news/real'
+  log.append({
+    type: 'page/result', url: copy, record: {
+      url: copy, canonicalUrl: real, status: 'fetched',
+      content: { title: '副本', text: '正文'.repeat(300), section: '通知公告', tables: [], attachments: [] },
+      fetchedAt: '2026-11-26T00:00:00.000Z',
+    },
+  })
+  log.append({ type: 'task/end', reason: 'completed', summary: { discovered: 1, fetched: 1, skipped: 0, failed: 0 } })
+
+  const structured = JSON.parse(crawlTaskToolResult(task.id, directory, true)) as { sources: { url: string }[] }
+  assert.equal(structured.sources[0].url, copy)
+  assert.ok(!structured.sources.some(source => source.url === real))
+  const text = crawlTaskToolResult(task.id, directory)
+  assert.ok(text.includes(`URL:${copy}`))
+  assert.ok(!text.includes(`URL:${real}`))
+})
+
 test('不存在的任务返回可读错误；参数校验拒绝非法 ID', async (t) => {
   const directory = temporaryDirectory(t)
   assert.match(crawlTaskToolResult('no-such-task', directory), /Error: 抓取任务不存在/)

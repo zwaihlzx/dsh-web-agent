@@ -82,6 +82,27 @@ test('文件锁互斥：运行期间外部无法加锁，解锁后可以', (t) =
   assert.doesNotThrow(() => loadCrawlTask(directory, task.id))
 })
 
+test('旧任务无 canonicalUrl 可加载，新字段类型非法被拒', (t) => {
+  const directory = temporaryDirectory(t)
+  const task = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })
+  const log = new CrawlLog(task)
+  log.append({ type: 'page/result', url: 'https://example.com/news/1', record: fetched('https://example.com/news/1') })
+  log.append({
+    type: 'page/result', url: 'https://example.com/news/2', record: {
+      ...fetched('https://example.com/news/2'),
+      canonicalUrl: 'https://example.com/news/real',
+    },
+  })
+  assert.equal(loadCrawlTask(directory, task.id).events.length, 3)
+
+  writeFileSync(task.path, readFileSync(task.path, 'utf8')
+    + JSON.stringify({
+      seq: 4, time: '2026-11-26T00:00:00.000Z',
+      payload: { type: 'page/result', url: 'https://example.com/news/3', record: { ...fetched('https://example.com/news/3'), canonicalUrl: 1 } },
+    }) + '\n')
+  assert.throws(() => loadCrawlTask(directory, task.id), /事件结构或序号无效/)
+})
+
 test('跳过页记录原因，删除任务清理目录', (t) => {
   const directory = temporaryDirectory(t)
   const task = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })

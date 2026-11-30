@@ -3,8 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { crawlReportMarkdown, crawlView } from '../src/local-crawl-view.ts'
 import { CrawlRunner } from '../src/web/crawl/runner.ts'
-import { loadCrawlTask } from '../src/web/crawl/store.ts'
+import { CrawlLog, createCrawlTask, loadCrawlTask } from '../src/web/crawl/store.ts'
 import type { CrawlEvent } from '../src/web/crawl/types.ts'
 
 const scope = { entry: 'https://example.com/news/', includePrefixes: ['/news/'], excludePrefixes: [] }
@@ -221,75 +222,268 @@ test('浏览器模式下静态空页面渲染失败,回退静态而非 failed', 
   assert.equal(runner.progress.skipped, 1)
 })
 
-test('canonical 去重不丢正文:副本先到且原版 404 时,副本以规范地址落库', async (t) => {
-  const directory = temporaryDirectory(t)
-  const detail = (canonical: string | undefined) => `<html><head><title>规范详情</title>${canonical ? `<link rel="canonical" href="${canonical}">` : ''}</head><body><article>${'<p>正文内容,规范地址的详情。'.repeat(50)}</article></body></html>${canonical ? '' : ''}</body></html>`
-  // 入口发现:先副本,后原版
-  const entry = '<html><body><a href="/news/copy">副本</a> <a href="/news/real">原版</a></body></html>'
-  const site = new Map<string, { status: number; contentType: string; text: string }>([
-    ['https://example.com/robots.txt', { status: 404, contentType: 'text/plain', text: '' }],
-    ['https://example.com/news/', { status: 200, contentType: 'text/html', text: entry }],
-    // 副本 200,声明原版为 canonical
-    ['https://example.com/news/copy', { status: 200, contentType: 'text/html', text: detail('https://example.com/news/real') }],
-    // 原版 404!
-    ['https://example.com/news/real', { status: 404, contentType: 'text/html', text: '' }],
-  ])
-  const readPage = (async (url: string, signal: AbortSignal) => {
+const detailPage = (title: string, canonical?: string, extra = '') =>
+  `<html><head><title>${title}</title>${canonical ? `<link rel="canonical" href="${canonical}">` : ''}</head>`
+  + `<body><article>${'<p>可核对的正文内容。'.repeat(50)}</p>${extra}</article></body></html>`
+
+function recordingReader(
+  site: Map<string, { status: number; contentType: string; text: string }>,
+  requests: string[],
+) {
+  return (async (url: string) => {
+    requests.push(url)
     const page = site.get(url)
     if (!page) return { url, status: 404, contentType: 'text/html', text: '' }
     return { url, ...page }
   }) as typeof import('../src/web/http.ts').readPublicPage
+}
+
+const pageRequests = (requests: string[]) => requests.filter(url => !url.endsWith('/robots.txt'))
+
+test('副本先读到正文:引用副本,未读的原版按重复跳过且不再请求', async (t) => {
+  const directory = temporaryDirectory(t)
+  const requests: string[] = []
+  const copy = 'https://example.com/news/copy'
+  const real = 'https://example.com/news/real'
+  const site = new Map<string, { status: number; contentType: string; text: string }>([
+    ['https://example.com/robots.txt', { status: 404, contentType: 'text/plain', text: '' }],
+    ['https://example.com/news/', {
+      status: 200, contentType: 'text/html',
+      text: '<html><body><a href="/news/copy">副本</a> <a href="/news/real">原版</a></body></html>',
+    }],
+    [copy, { status: 200, contentType: 'text/html', text: detailPage('规范详情', real) }],
+    [real, { status: 404, contentType: 'text/html', text: '' }],
+  ])
   const runner = CrawlRunner.start({
-    directory,
-    scope: { entry: 'https://example.com/news/', includePrefixes: [], excludePrefixes: [], browser: false },
-    budget: { maxPages: 5, maxDurationMs: 60_000, requestDelayMs: 1 },
-    readPage,
+    directory, scope: { entry: 'https://example.com/news/', includePrefixes: [], excludePrefixes: [], browser: false },
+    budget, readPage: recordingReader(site, requests),
   })
   await runner.run(new AbortController().signal)
-  const task = loadCrawlTask(directory, runner.id)
-  const results = task.events.flatMap(({ payload }) => payload.type === 'page/result' ? [payload.record] : [])
-  const fetched = results.filter(r => r.status === 'fetched')
-  // 副本以规范地址保存了正文,原版(404)按失败记录
+
+  const records = task_records(directory, runner.id)
+  const fetched = records.filter(record => record.status === 'fetched')
   assert.equal(fetched.length, 1)
-  assert.equal(fetched[0].url, 'https://example.com/news/real')
-  assert.match(fetched[0].content.title, /规范详情/)
-  const failed = results.find(r => r.status === 'failed')
-  assert.equal(failed, undefined)
+  assert.equal(fetched[0].url, copy)
+  assert.equal(fetched[0].content.sourceUrl, copy)
+  assert.equal(fetched[0].canonicalUrl, real)
+  const original = records.find(record => record.url === real)
+  assert.equal(original?.status, 'skipped')
+  if (original?.status === 'skipped') assert.equal(original.reason, 'duplicate')
+  assert.ok(!pageRequests(requests).includes(real))
+  const report = crawlReportMarkdown(crawlView(loadCrawlTask(directory, runner.id), false))
+  assert.ok(report.includes(`网址：${copy}`))
+  assert.ok(report.includes(`规范地址：${real}`))
 })
 
-test('canonical 去重:原版已成功时副本跳过;跨域 canonical 不生效', async (t) => {
+test('原版先返回 404:副本仍保存,引用指向实际读到的副本', async (t) => {
   const directory = temporaryDirectory(t)
-  const detail = (canonical: string | undefined) => `<html><head><title>详情</title>${canonical ? `<link rel="canonical" href="${canonical}">` : ''}</head><body><article>${'<p>可核对的正文内容。'.repeat(50)}</p></article></body></html>`
-  // 原版在前,副本在后(处理顺序按发现顺序)
-  const entry = '<html><body><a href="/news/real">原版</a> <a href="/news/copy">副本</a> <a href="/news/foreign">跨域声明</a></body></html>'
+  const requests: string[] = []
+  const copy = 'https://example.com/news/copy'
+  const real = 'https://example.com/news/real'
   const site = new Map<string, { status: number; contentType: string; text: string }>([
     ['https://example.com/robots.txt', { status: 404, contentType: 'text/plain', text: '' }],
-    ['https://example.com/news/', { status: 200, contentType: 'text/html', text: entry }],
-    ['https://example.com/news/real', { status: 200, contentType: 'text/html', text: detail(undefined) }],
-    ['https://example.com/news/copy', { status: 200, contentType: 'text/html', text: detail('https://example.com/news/real') }],
-    // 声明跨域 canonical:不生效,页面按自身地址保存
-    ['https://example.com/news/foreign', { status: 200, contentType: 'text/html', text: detail('https://other.example/canonical') }],
+    ['https://example.com/news/', {
+      status: 200, contentType: 'text/html',
+      text: '<html><body><a href="/news/real">原版</a> <a href="/news/copy">副本</a></body></html>',
+    }],
+    [real, { status: 404, contentType: 'text/html', text: '' }],
+    [copy, { status: 200, contentType: 'text/html', text: detailPage('副本详情', real) }],
   ])
-  const readPage = (async (url: string, signal: AbortSignal) => {
+  const runner = CrawlRunner.start({
+    directory, scope: { entry: 'https://example.com/news/', includePrefixes: [], excludePrefixes: [], browser: false },
+    budget, readPage: recordingReader(site, requests),
+  })
+  await runner.run(new AbortController().signal)
+
+  const records = task_records(directory, runner.id)
+  const failed = records.find(record => record.url === real)
+  assert.equal(failed?.status, 'failed')
+  if (failed?.status === 'failed') assert.equal(failed.code, 'http_404')
+  const fetched = records.filter(record => record.status === 'fetched')
+  assert.equal(fetched.length, 1)
+  assert.equal(fetched[0].url, copy)
+  assert.equal(fetched[0].content.sourceUrl, copy)
+  assert.equal(fetched[0].canonicalUrl, real)
+  assert.ok(pageRequests(requests).includes(real))
+  assert.ok(pageRequests(requests).includes(copy))
+  const report = crawlReportMarkdown(crawlView(loadCrawlTask(directory, runner.id), false))
+  assert.ok(report.includes(`网址：${copy}`))
+})
+
+test('原版先成功:副本跳过,引用原版;跨域 canonical 不生效', async (t) => {
+  const directory = temporaryDirectory(t)
+  const requests: string[] = []
+  const real = 'https://example.com/news/real'
+  const copy = 'https://example.com/news/copy'
+  const foreign = 'https://example.com/news/foreign'
+  const site = new Map<string, { status: number; contentType: string; text: string }>([
+    ['https://example.com/robots.txt', { status: 404, contentType: 'text/plain', text: '' }],
+    ['https://example.com/news/', {
+      status: 200, contentType: 'text/html',
+      text: '<html><body><a href="/news/real">原版</a> <a href="/news/copy">副本</a> <a href="/news/foreign">跨域声明</a></body></html>',
+    }],
+    [real, { status: 200, contentType: 'text/html', text: detailPage('原版详情') }],
+    [copy, { status: 200, contentType: 'text/html', text: detailPage('副本详情', real) }],
+    [foreign, { status: 200, contentType: 'text/html', text: detailPage('跨域详情', 'https://other.example/canonical') }],
+  ])
+  const runner = CrawlRunner.start({
+    directory, scope: { entry: 'https://example.com/news/', includePrefixes: [], excludePrefixes: [], browser: false },
+    budget, readPage: recordingReader(site, requests),
+  })
+  await runner.run(new AbortController().signal)
+
+  const records = task_records(directory, runner.id)
+  const fetched = records.filter(record => record.status === 'fetched')
+  assert.deepEqual(fetched.map(record => record.url).sort(), [foreign, real])
+  assert.equal(fetched.find(record => record.url === foreign)?.canonicalUrl, undefined)
+  const duplicate = records.find(record => record.url === copy)
+  assert.equal(duplicate?.status, 'skipped')
+  if (duplicate?.status === 'skipped') assert.equal(duplicate.reason, 'duplicate')
+  // 副本身份仍会被请求一次以发现 canonical,但不会保存正文。
+  assert.ok(pageRequests(requests).includes(copy))
+  const report = crawlReportMarkdown(crawlView(loadCrawlTask(directory, runner.id), false))
+  assert.ok(report.includes(`网址：${real}`))
+  assert.ok(report.includes(`网址：${foreign}`))
+  assert.ok(!report.includes(`网址：${copy}`))
+})
+
+test('副本保存后才从正文发现的原版不再请求,按重复跳过', async (t) => {
+  const directory = temporaryDirectory(t)
+  const requests: string[] = []
+  const copy = 'https://example.com/news/copy'
+  const real = 'https://example.com/news/real'
+  const site = new Map<string, { status: number; contentType: string; text: string }>([
+    ['https://example.com/robots.txt', { status: 404, contentType: 'text/plain', text: '' }],
+    ['https://example.com/news/', {
+      status: 200, contentType: 'text/html', text: '<html><body><a href="/news/copy">副本</a></body></html>',
+    }],
+    [copy, {
+      status: 200, contentType: 'text/html',
+      text: detailPage('副本详情', real, '<a href="/news/real">原版链接</a>'),
+    }],
+    [real, { status: 200, contentType: 'text/html', text: detailPage('原版详情') }],
+  ])
+  const runner = CrawlRunner.start({
+    directory, scope: { entry: 'https://example.com/news/', includePrefixes: [], excludePrefixes: [], browser: false },
+    budget, readPage: recordingReader(site, requests),
+  })
+  await runner.run(new AbortController().signal)
+
+  const records = task_records(directory, runner.id)
+  assert.deepEqual(records.filter(record => record.status === 'fetched').map(record => record.url), [copy])
+  const discoveredLater = records.find(record => record.url === real)
+  assert.equal(discoveredLater?.status, 'skipped')
+  if (discoveredLater?.status === 'skipped') assert.equal(discoveredLater.reason, 'duplicate')
+  assert.ok(!pageRequests(requests).includes(real))
+})
+
+test('副本实际地址带查询参数时,详情判定仍以 canonical 为准', async (t) => {
+  const directory = temporaryDirectory(t)
+  const requests: string[] = []
+  const copy = 'https://example.com/news/copy?id=abc'
+  const real = 'https://example.com/news/real'
+  const site = new Map<string, { status: number; contentType: string; text: string }>([
+    ['https://example.com/robots.txt', { status: 404, contentType: 'text/plain', text: '' }],
+    ['https://example.com/news/', {
+      status: 200, contentType: 'text/html', text: '<html><body><a href="/news/copy?id=abc">副本</a></body></html>',
+    }],
+    [copy, { status: 200, contentType: 'text/html', text: detailPage('带参数详情', real) }],
+  ])
+  const runner = CrawlRunner.start({
+    directory, scope: { entry: 'https://example.com/news/', includePrefixes: [], excludePrefixes: [], browser: false },
+    budget, readPage: recordingReader(site, requests),
+  })
+  await runner.run(new AbortController().signal)
+
+  const records = task_records(directory, runner.id)
+  const fetched = records.filter(record => record.status === 'fetched')
+  assert.equal(fetched.length, 1)
+  assert.equal(fetched[0].url, copy)
+  assert.equal(fetched[0].canonicalUrl, real)
+})
+
+test('中断恢复后正文、来源链接与去重状态保持一致', async (t) => {
+  const directory = temporaryDirectory(t)
+  const requests: string[] = []
+  const copy = 'https://example.com/news/copy'
+  const real = 'https://example.com/news/real'
+  const second = 'https://example.com/news/second'
+  const controller = new AbortController()
+  const site = new Map<string, { status: number; contentType: string; text: string }>([
+    ['https://example.com/robots.txt', { status: 404, contentType: 'text/plain', text: '' }],
+    ['https://example.com/news/', {
+      status: 200, contentType: 'text/html',
+      text: '<html><body><a href="/news/copy">副本</a> <a href="/news/second">第二条</a></body></html>',
+    }],
+    [copy, {
+      status: 200, contentType: 'text/html',
+      text: detailPage('副本详情', real, '<a href="/news/real">原版链接</a>'),
+    }],
+    [second, { status: 200, contentType: 'text/html', text: detailPage('第二条详情') }],
+    [real, { status: 404, contentType: 'text/html', text: '' }],
+  ])
+  const readPage = (async (url: string) => {
+    requests.push(url)
+    if (url === copy) controller.abort(new Error('用户停止'))
     const page = site.get(url)
     if (!page) return { url, status: 404, contentType: 'text/html', text: '' }
     return { url, ...page }
   }) as typeof import('../src/web/http.ts').readPublicPage
   const runner = CrawlRunner.start({
-    directory,
-    scope: { entry: 'https://example.com/news/', includePrefixes: [], excludePrefixes: [], browser: false },
-    budget: { maxPages: 5, maxDurationMs: 60_000, requestDelayMs: 1 },
-    readPage,
+    directory, scope: { entry: 'https://example.com/news/', includePrefixes: [], excludePrefixes: [], browser: false },
+    budget, readPage,
   })
+  await assert.rejects(runner.run(controller.signal), /用户停止/)
+
+  const copyReadsBeforeResume = requests.filter(url => url === copy).length
+  assert.equal(copyReadsBeforeResume, 1)
+  assert.equal(requests.filter(url => url === real).length, 0)
+
+  const resumed = CrawlRunner.resume({ directory, id: runner.id, readPage })
+  await resumed.run(new AbortController().signal)
+
+  assert.equal(resumed.progress.fetched, 2)
+  assert.equal(requests.filter(url => url === copy).length, 1)
+  assert.equal(requests.filter(url => url === real).length, 0)
+  const records = task_records(directory, runner.id)
+  const copies = records.filter(record => record.status === 'fetched' && record.url === copy)
+  assert.equal(copies.length, 1)
+  assert.equal(copies[0].canonicalUrl, real)
+  assert.equal(copies[0].content.sourceUrl, copy)
+  const original = records.find(record => record.url === real)
+  assert.equal(original?.status, 'skipped')
+  if (original?.status === 'skipped') assert.equal(original.reason, 'duplicate')
+  assert.ok(task_records(directory, runner.id).some(record => record.status === 'fetched' && record.url === second))
+})
+
+test('恢复时从 canonicalUrl 重建去重状态,已被代表的原版不再请求', async (t) => {
+  const directory = temporaryDirectory(t)
+  const requests: string[] = []
+  const copy = 'https://example.com/news/copy'
+  const real = 'https://example.com/news/real'
+  const task = createCrawlTask(directory, { type: 'task/start', entry: scope.entry, scope, budget })
+  const log = new CrawlLog(task)
+  log.append({ type: 'page/discovered', url: real, foundFrom: scope.entry })
+  log.append({
+    type: 'page/result', url: copy, record: {
+      url: copy, canonicalUrl: real, status: 'fetched',
+      content: { title: '副本', text: '正文'.repeat(300), section: '/news/', tables: [], attachments: [] },
+      fetchedAt: '2026-11-26T00:00:00.000Z',
+    },
+  })
+  const readPage = (async (url: string) => {
+    requests.push(url)
+    return { url, status: 404, contentType: 'text/html', text: '' }
+  }) as typeof import('../src/web/http.ts').readPublicPage
+  const runner = CrawlRunner.resume({ directory, id: task.id, readPage })
   await runner.run(new AbortController().signal)
-  const results = task_records(directory, runner.id)
-  const fetched = results.filter(r => r.status === 'fetched')
-  // 原版与跨域声明页各保存一条;副本(声明指向已成功的原版)跳过
-  assert.equal(fetched.length, 2)
-  assert.ok(fetched.some(r => r.url === 'https://example.com/news/real'))
-  assert.ok(fetched.some(r => r.url === 'https://example.com/news/foreign'))
-  const skipped = results.find(r => r.status === 'skipped' && r.url === 'https://example.com/news/copy')
-  assert.equal(skipped?.reason, 'duplicate')
+
+  assert.equal(pageRequests(requests).length, 0)
+  const records = task_records(directory, task.id)
+  const original = records.find(record => record.url === real)
+  assert.equal(original?.status, 'skipped')
+  if (original?.status === 'skipped') assert.equal(original.reason, 'duplicate')
+  assert.equal(records.filter(record => record.status === 'fetched' && record.url === copy).length, 1)
 })
 
 function task_records(directory: string, id: string) {

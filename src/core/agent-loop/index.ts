@@ -28,30 +28,33 @@ export async function runAgentTurn(
     for (let step = 1; step <= maxSteps; step++) {
       signal.throwIfAborted()
       session.append({ type: 'step/start', turnId, step })
+      // The last call runs without tools so the turn always ends with an answer.
+      const lastStep = step === maxSteps
       const reply = await llm.complete({
         messages: modelHistory(session, systemPrompt),
-        tools: [...tools.values()],
+        tools: lastStep ? [] : [...tools.values()],
         signal,
         onDelta,
       })
       signal.throwIfAborted()
+      const toolCalls = lastStep ? undefined : reply.toolCalls
 
       const assistant: Message = {
         role: 'assistant',
         content: reply.content ?? '',
-        ...(reply.toolCalls?.length ? { toolCalls: reply.toolCalls } : {}),
+        ...(toolCalls?.length ? { toolCalls } : {}),
       }
       session.append({ type: 'message', message: assistant })
 
-      if (!reply.toolCalls?.length) {
+      if (!toolCalls?.length) {
         const answer = reply.content?.trim() || '(模型未返回文本)'
         session.append({ type: 'step/end', turnId, step })
         session.append({ type: 'turn/end', turnId, output: answer, ...(reply.finishReason === 'length' ? { truncated: true as const } : {}) })
         return answer
       }
 
-      pendingCalls = [...reply.toolCalls]
-      for (const call of reply.toolCalls) {
+      pendingCalls = [...toolCalls]
+      for (const call of toolCalls) {
         signal.throwIfAborted()
         const output = await executeTool(
           { session, tools, maxToolOutput },

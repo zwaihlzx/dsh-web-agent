@@ -52,6 +52,9 @@ function followTask(id, running) {
       pending = lines.pop() ?? ''
       for (const line of lines) {
         if (!line.trim()) continue
+        let event
+        try { event = JSON.parse(line) } catch { continue }
+        if (event.type === 'error' && typeof event.error === 'string') showError(new Error(event.error))
         // Any live event means the task moved: re-read the full state at the next tick.
         refresh()
       }
@@ -132,6 +135,7 @@ async function refresh() {
     if (!list.some(task => task.id === selected)) selected = list[0]?.id ?? ''
     tasks.value = selected
     const task = list.find(item => item.id === selected)
+    if (task?.error) showError(new Error(task.error))
     const busy = list.some(item => item.status === 'running')
     submit.disabled = acting || busy
     resume.disabled = acting || busy

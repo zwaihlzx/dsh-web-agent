@@ -119,6 +119,9 @@ export function createLocalServer(config: {
     `${loginCookie}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${publicOrigin ? '; Secure' : ''}`
   let running: { directory: string; id: string; token: string; controller: AbortController; stopRequested: boolean } | undefined
   let runningCrawl: CrawlRunState | undefined
+  // Unexpected crawl failures are kept per task so the detail/list APIs can surface them; a new run clears it.
+  const crawlFailures = new Map<string, string>()
+  const failureKey = (directory: string, id: string) => `${directory}\u0000${id}`
   const revoke = (token: string) => {
     logins.delete(token)
     if (running?.token === token) {
@@ -167,9 +170,16 @@ export function createLocalServer(config: {
     const controller = new AbortController()
     const active: CrawlRunState = { directory, id: runner.id, token, controller, subscribers: new Set(), lastProgress: {} }
     runningCrawl = active
+    crawlFailures.delete(failureKey(directory, runner.id))
     const timer = setInterval(() => currentLogin(token), 1000).unref()
     // An interrupted task has no terminal event. Its saved pages can be inspected and the task resumed.
-    void runner.run(controller.signal, progress => publishCrawlEvent(active, { type: 'progress', ...progress })).catch(() => {}).finally(() => {
+    void runner.run(controller.signal, progress => publishCrawlEvent(active, { type: 'progress', ...progress })).catch((error) => {
+      if (controller.signal.aborted) return
+      const message = '抓取任务异常结束，可稍后继续'
+      crawlFailures.set(failureKey(directory, runner.id), message)
+      console.error(`抓取任务 ${runner.id} 异常：`, error instanceof Error ? error.message : String(error))
+      publishCrawlEvent(active, { type: 'error', code: 'crawl_failed', error: message })
+    }).finally(() => {
       clearInterval(timer)
       publishCrawlEvent(active, { type: 'end', status: 'stopped' })
       // End every subscriber's stream: clients finish their fetch and fall back to polling.
@@ -377,7 +387,9 @@ export function createLocalServer(config: {
             if (!entry.isDirectory()) return []
             try {
               const active = runningCrawl?.directory === crawlDirectory && runningCrawl.id === entry.name
-              return [crawlSummary(loadCrawlTask(crawlDirectory, entry.name), active)]
+              const summary = crawlSummary(loadCrawlTask(crawlDirectory, entry.name), active)
+              const error = crawlFailures.get(failureKey(crawlDirectory, entry.name))
+              return [error ? { ...summary, error } : summary]
             } catch { return [] }
           }).sort((left, right) => right.createdAt.localeCompare(left.createdAt)))
           return
@@ -414,7 +426,8 @@ export function createLocalServer(config: {
         const active = runningCrawl?.directory === crawlDirectory && runningCrawl.id === id ? runningCrawl : undefined
         if (method === 'GET' && (!action || action === '/export')) {
           if (action) response.setHeader('Content-Disposition', `attachment; filename="crawl-${id}.json"`)
-          json(response, 200, crawlView(task, Boolean(active)))
+          const error = crawlFailures.get(failureKey(crawlDirectory, id))
+          json(response, 200, { ...crawlView(task, Boolean(active)), ...(error ? { error } : {}) })
           return
         }
         if (method === 'GET' && action === '/events') {

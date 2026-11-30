@@ -20,7 +20,7 @@ function capture() {
   }
 }
 
-test('聊天复用历史，每轮搜索两次、读取三页的预算独立', async () => {
+test('聊天复用历史，每轮搜索四次、读取五次的预算独立', async () => {
   let searches = 0
   let pages = 0
   const llm: Llm = { async complete({ messages }) {
@@ -28,12 +28,12 @@ test('聊天复用历史，每轮搜索两次、读取三页的预算独立', as
     if (messages.at(-1)?.role === 'user') {
       if (lastUser > 1) assert(messages.some(m => m.content === '第一轮回答'))
       return { toolCalls: [
-        ...Array.from({ length: 2 }, (_, i) => ({ id: `s${lastUser}-${i}`, name: 'web_search', arguments: { query: 'Agent' } })),
-        ...Array.from({ length: 3 }, (_, i) => ({ id: `f${lastUser}-${i}`, name: 'web_fetch', arguments: { url: 'https://example.com/docs' } })),
+        ...Array.from({ length: 4 }, (_, i) => ({ id: `s${lastUser}-${i}`, name: 'web_search', arguments: { query: `Agent-${lastUser}-${i}` } })),
+        ...Array.from({ length: 5 }, (_, i) => ({ id: `f${lastUser}-${i}`, name: 'web_fetch', arguments: { url: 'https://example.com/docs' } })),
       ] }
     }
     const results = messages.slice(lastUser + 1).filter(m => m.role === 'tool')
-    assert.equal(results.length, 5)
+    assert.equal(results.length, 9)
     results.forEach(m => assert.doesNotThrow(() => JSON.parse(m.content)))
     return { content: lastUser === 1 ? '第一轮回答' : '第二轮回答' }
   } }
@@ -46,8 +46,8 @@ test('聊天复用历史，每轮搜索两次、读取三页的预算独立', as
       return { url, status: url.endsWith('/robots.txt') ? 404 : 200, contentType: 'text/plain', text: '正文' }
     },
   } }, Readable.from(['第一问\n第二问\n/exit\n不能执行\n']), out.output)
-  assert.equal(searches, 4)
-  assert.equal(pages, 6)
+  assert.equal(searches, 8)
+  assert.equal(pages, 10)
   assert.match(out.text(), /第一轮回答[\s\S]*第二轮回答/)
   assert.doesNotMatch(out.text(), /错误/)
 })
@@ -217,7 +217,7 @@ const env = { ...process.env, DEEPSEEK_API_KEY: 'fixture', DEEPSEEK_MODEL: 'fixt
 
 test('聊天帮助和缺少配置无需联网', () => {
   const help = execFileSync(process.execPath, [cli, '--help'], { encoding: 'utf8' })
-  assert.match(help, /每轮最多搜索 2 次/)
+  assert.match(help, /每轮最多搜索 4 次/)
   assert.match(help, /\/trace 编号/)
   assert.match(help, /--resume <会话ID>/)
   assert.throws(() => execFileSync(process.execPath, [cli], { env: { ...env, DEEPSEEK_API_KEY: '' }, stdio: 'pipe' }),

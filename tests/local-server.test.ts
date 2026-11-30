@@ -277,7 +277,7 @@ test('本地 API 创建、搜索和读取两类资料，重启后保留来源、
       { url: missingUrl, status: 'error' },
       { url: snippetUrl, status: 'snippet' },
     ])
-    assert.deepEqual(view.usage, { search: { used: 1, limit: 2 }, read: { used: 2, limit: 3, succeeded: 1 } })
+    assert.deepEqual(view.usage, { search: { used: 1, limit: 4 }, read: { used: 2, limit: 5, succeeded: 1 } })
     assert.equal(view.sources[1].issue.code, 'source_not_found')
     assert.doesNotMatch(view.sources[1].excerpt, /HTTP 404/)
     assert.equal(view.tools[2].status, 'error')
@@ -301,7 +301,7 @@ test('本地 API 创建、搜索和读取两类资料，重启后保留来源、
     const continued = await result.json()
     assert.equal(continued.messages.at(-1).content, '已续聊')
     assert.deepEqual(continued.messages.at(-1).citations, [{ url: pdfUrl, status: 'read', pages: [2], earlier: true }])
-    assert.deepEqual(continued.usage, { search: { used: 0, limit: 2 }, read: { used: 0, limit: 3, succeeded: 0 } })
+    assert.deepEqual(continued.usage, { search: { used: 0, limit: 4 }, read: { used: 0, limit: 5, succeeded: 0 } })
     assert.equal(continued.tools.length, 3)
   } finally {
     await second.close()
@@ -360,7 +360,7 @@ test('本地 API 限制来源、请求体和并行写入，模型失败后可续
     const failedView = (await (await server.get(path)).json()).messages
     assert.doesNotMatch(JSON.stringify(failedView), /provider-secret/)
     assert.equal(failedView[1].failed, true)
-    assert.deepEqual(detail.usage, { search: { used: 0, limit: 2 }, read: { used: 0, limit: 3, succeeded: 0 } })
+    assert.deepEqual(detail.usage, { search: { used: 0, limit: 4 }, read: { used: 0, limit: 5, succeeded: 0 } })
     const resumed = await server.post(path + '/messages', '再次尝试')
     assert.equal(resumed.status, 200)
     assert.deepEqual((await resumed.json()).messages.map((message: { content: string }) => message.content), [
@@ -376,14 +376,14 @@ test('本地 API 限制来源、请求体和并行写入，模型失败后可续
 test('资料部分失败时保留回答，超限拦截不增加本轮用量', { timeout: 5000 }, async (t) => {
   const directory = await temporaryDirectory(t)
   const base = 'https://example.com'
-  const targets = ['article', 'missing.pdf', 'blocked', 'over-budget'].map(path => `${base}/${path}`)
+  const targets = ['article', 'missing.pdf', 'blocked', 'another', 'last', 'over-budget'].map(path => `${base}/${path}`)
   let searches = 0
   const reads: string[] = []
   const server = await start(directory, { async complete({ messages }) {
     if (messages.at(-1)?.role === 'tool') return { content: '已从网页找到依据，但未能读取 PDF。' }
     return { toolCalls: [
-      ...Array.from({ length: 3 }, (_, index) => ({
-        id: `search-${index}`, name: 'web_search', arguments: { query: '文档' },
+      ...Array.from({ length: 5 }, (_, index) => ({
+        id: `search-${index}`, name: 'web_search', arguments: { query: `文档-${index}` },
       })),
       ...targets.map((url, index) => ({ id: `read-${index}`, name: 'web_fetch', arguments: { url } })),
     ] }
@@ -406,13 +406,13 @@ test('资料部分失败时保留回答，超限拦截不增加本轮用量', { 
     const view = await response.json()
     assert.equal(view.messages.at(-1).content, '已从网页找到依据，但未能读取 PDF。')
     assert.equal(view.sources[0].status, 'read')
-    assert.deepEqual(view.sources.slice(1).map(({ issue }: { issue: { code: string } }) => issue.code), [
+    assert.deepEqual(view.sources.filter(({ status }: { status: string }) => status === 'error').map(({ issue }: { issue: { code: string } }) => issue.code), [
       'source_not_found', 'site_blocked', 'read_limit',
     ])
-    assert.equal(view.tools[2].code, 'search_limit')
-    assert.deepEqual(view.usage, { search: { used: 2, limit: 2 }, read: { used: 3, limit: 3, succeeded: 1 } })
-    assert.equal(searches, 2)
-    assert.deepEqual(reads, [base + '/robots.txt', targets[0], base + '/robots.txt', targets[1], base + '/robots.txt'])
+    assert.equal(view.tools[4].code, 'search_limit')
+    assert.deepEqual(view.usage, { search: { used: 4, limit: 4 }, read: { used: 5, limit: 5, succeeded: 3 } })
+    assert.equal(searches, 4)
+    assert.deepEqual(reads, targets.slice(0, 5).flatMap((url, index) => index === 2 ? [base + '/robots.txt'] : [base + '/robots.txt', url]))
   } finally {
     await server.close()
   }
@@ -458,14 +458,14 @@ test('追问不调用工具时，只能引用本会话此前读到的正文；�
       [final, 'read'], [snippetUrl, 'snippet'], [missingUrl, 'error'],
     ])
     assert.deepEqual(first.sources[0].aliases, [requested])
-    assert.deepEqual(first.usage.read, { used: 2, limit: 3, succeeded: 1 })
+    assert.deepEqual(first.usage.read, { used: 2, limit: 5, succeeded: 1 })
     const networkBefore = network.length
 
     const followUp = await (await server.post(path, '哪条结论最弱？')).json()
     assert.equal(network.length, networkBefore)
     assert.equal(searches, 1)
     assert.equal(followUp.tools.length, 3)
-    assert.deepEqual(followUp.usage, { search: { used: 0, limit: 2 }, read: { used: 0, limit: 3, succeeded: 0 } })
+    assert.deepEqual(followUp.usage, { search: { used: 0, limit: 4 }, read: { used: 0, limit: 5, succeeded: 0 } })
     assert.deepEqual(followUp.messages.at(-1).citations, [
       { url: final, status: 'read', pages: [2], aliases: [requested], earlier: true },
     ])
@@ -542,7 +542,7 @@ test('进度流持续返回真实步骤，结果沿用原格式，进度不含�
     assert.doesNotMatch(progressText, /secret-query|example\.com|never-expose|正文|arguments|content/)
     const result = events.at(-1)
     assert.equal(result.messages.at(-1).content, '最终回答')
-    assert.deepEqual(result.usage, { search: { used: 1, limit: 2 }, read: { used: 1, limit: 3, succeeded: 1 } })
+    assert.deepEqual(result.usage, { search: { used: 1, limit: 4 }, read: { used: 1, limit: 5, succeeded: 1 } })
     assert.equal(result.sources[0].status, 'read')
     assert.equal(result.tools.length, 2)
   } finally {
@@ -556,7 +556,7 @@ test('只有实际开始的读取显示进度，参数错误和超预算调用�
     if (messages.at(-1)?.role === 'tool') return { content: '完成' }
     return { toolCalls: [
       { id: 'invalid', name: 'web_fetch', arguments: {} },
-      ...Array.from({ length: 4 }, (_, index) => ({
+      ...Array.from({ length: 6 }, (_, index) => ({
         id: `read-${index}`, name: 'web_fetch', arguments: { url: `https://example.com/${index}` },
       })),
     ] }
@@ -570,9 +570,9 @@ test('只有实际开始的读取显示进度，参数错误和超预算调用�
     const { id } = await (await server.post(sessionsPath)).json()
     const response = await streamQuestion(server, `${sessionsPath}/${id}/messages`, '检查预算')
     const events = await readEvents(response)
-    assert.deepEqual(events.filter(event => event.phase === 'read').map(event => event.index), [1, 2, 3])
+    assert.deepEqual(events.filter(event => event.phase === 'read').map(event => event.index), [1, 2, 3, 4, 5])
     assert.equal(events.at(-1).type, 'result')
-    assert.equal(events.at(-1).usage.read.used, 3)
+    assert.deepEqual(events.at(-1).usage.read, { used: 5, limit: 5, succeeded: 5 })
     assert.equal(events.at(-1).tools[0].status, 'error')
     assert.equal(events.at(-1).tools.at(-1).code, 'read_limit')
   } finally {

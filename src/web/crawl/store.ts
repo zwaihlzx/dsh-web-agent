@@ -23,7 +23,10 @@ function validPageContent(value: unknown): boolean {
 function validPageRecord(value: unknown): value is PageRecord {
   if (!isRecord(value) || typeof value.url !== 'string') return false
   if (value.foundFrom !== undefined && typeof value.foundFrom !== 'string') return false
-  if (value.status === 'fetched') return validPageContent(value.content)
+  if (value.status === 'fetched') {
+    return validPageContent(value.content)
+      && (value.canonicalUrl === undefined || typeof value.canonicalUrl === 'string')
+  }
   if (value.status === 'skipped') return typeof value.reason === 'string'
   if (value.status === 'failed') return typeof value.code === 'string' && typeof value.error === 'string'
   return false

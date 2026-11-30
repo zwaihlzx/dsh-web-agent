@@ -9,6 +9,7 @@ import { terminalText } from '../src/cli.ts'
 import { extractPage, pageJson, robotsAllows } from '../src/web/content.ts'
 import { isPublicAddress, publicUrl, readJsonResponse, readPublicPage } from '../src/web/http.ts'
 import { createWebTools } from '../src/web/tools.ts'
+import { dedupeResults, searchResultKey } from '../src/web/search-results.ts'
 import { ToolExecutionError } from '../src/core/tools/execution-error.ts'
 
 const context = () => ({ signal: new AbortController().signal })
@@ -35,19 +36,39 @@ test('URL 与 IP 校验拒绝本机、私网、映射地址和非标准入口', 
 })
 
 test('正文提取清除脚本和导航，解码实体并保留正文', () => {
-  const page = extractPage('<title>A &amp; B</title><nav>导航</nav><script>secret()</script><style>.x{}</style><main><h1>标题</h1><p>正文&nbsp;&#20013;&#x6587; &lt;示例&gt;</p></main>')
+  const page = extractPage('<title>A &amp; B</title><nav>导航</nav><script>secret()</script><style>.x{}</style><main><h1>标题</h1><p>正文&nbsp;&#20013;&#x6587; &lt;示例&gt;</p></main>', pageUrl)
   assert.equal(page.title, 'A & B')
   assert.match(page.text, /正文 中文 <示例>/)
   assert.doesNotMatch(page.text, /secret|导航|\.x/)
 })
 
+test('非公网页面地址只跳过链接提取，正文仍可读取', () => {
+  const page = extractPage('<title>本机</title><a href="/x">栏目</a><p>正文</p>', 'http://127.0.0.1/')
+  assert.equal(page.title, '本机')
+  assert.match(page.text, /正文/)
+  assert.deepEqual(page.links, [])
+})
+
 test('长网页在 JSON 序列化前缩短，转义字符不损坏结构', () => {
-  const output = pageJson({ url: pageUrl, title: '测试', text: '\u0001"\\'.repeat(20_000) })
+  const anchors = Array.from({ length: 40 }, (_, i) => `<a href="/${i}/${'x'.repeat(1200)}">栏目 ${i}</a>`).join('')
+  const { links } = extractPage(anchors, pageUrl)
+  const output = pageJson({ url: pageUrl, title: '测试', text: '\u0001"\\'.repeat(20_000), links })
   assert(output.length <= 12_000)
   const result = JSON.parse(output)
   assert.equal(result.truncated, true)
   assert.equal(result.url, pageUrl)
   assert(result.text.length > 0)
+  assert.equal(result.links.length, 1)
+})
+
+test('链接过多时先保留正文并丢弃链接，返回标记而不死循环', () => {
+  const links = Array.from({ length: 20 }, (_, i) => ({ label: `栏目 ${i}`, url: `https://example.com/${i}/${'x'.repeat(700)}` }))
+  const output = pageJson({ url: pageUrl, title: '测试', text: '正文'.repeat(100), links })
+  assert(output.length <= 12_000)
+  const result = JSON.parse(output)
+  assert.equal(result.linksTruncated, true)
+  assert.equal(result.links, undefined)
+  assert.equal(result.text, '正文'.repeat(100))
 })
 
 test('PDF 页码只包含实际返回正文的页面，包括 JSON 大小限制后的结果', () => {
@@ -105,14 +126,14 @@ test('robots 大量通配符的失败匹配不会阻塞进程', () => {
   execFileSync(process.execPath, ['--input-type=module', '-e', code], { timeout: 2000, stdio: 'pipe' })
 })
 
-test('搜索校验参数、发送固定预算请求，过滤危险链接并限制次数', async () => {
+test('搜索校验参数、发送固定预算请求，过滤危险链接并限制四次搜索', async () => {
   let calls = 0
   const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async (url, init) => {
     calls++
     assert.equal(url, 'https://api.tavily.com/search')
     const body = JSON.parse(String(init?.body))
-    assert.equal(body.query, 'Agent')
-    assert.equal(body.max_results, 3)
+    assert(['Agent', '其它问题', '第三个问题', '第四个问题', '第五个问题'].includes(String(body.query)))
+    assert.equal(body.max_results, 8)
     assert.equal(body.search_depth, 'basic')
     assert.equal(init?.redirect, 'error')
     return Response.json({ results: [{ url: pageUrl, title: '好链接', content: '摘要'.repeat(1000) }, { url: 'http://127.0.0.1/' }] })
@@ -121,9 +142,12 @@ test('搜索校验参数、发送固定预算请求，过滤危险链接并限�
   const result = JSON.parse(await search.execute({ query: ' Agent ' }, context()))
   assert.equal(result.results.length, 1)
   assert(result.results[0].snippet.length <= 900)
-  await search.execute({ query: 'Agent' }, context())
-  await assert.rejects(search.execute({ query: 'Agent' }, context()), /上限 2/)
-  assert.equal(calls, 2)
+  assert.equal(await search.execute({ query: 'Agent' }, context()), JSON.stringify(result))
+  await search.execute({ query: '其它问题' }, context())
+  await search.execute({ query: '第三个问题' }, context())
+  await search.execute({ query: '第四个问题' }, context())
+  await assert.rejects(search.execute({ query: '第五个问题' }, context()), /上限 4/)
+  assert.equal(calls, 4)
 })
 
 test('搜索无结果、HTTP 错误、格式错误和缺少密钥明确处理', async () => {
@@ -135,6 +159,68 @@ test('搜索无结果、HTTP 错误、格式错误和缺少密钥明确处理', 
     const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => response })
     await assert.rejects(search.execute({ query: 'Agent' }, context()), /HTTP 401|results/)
   }
+})
+
+test('搜索结果按归一化地址去重，维基语言版本视为同一来源', () => {
+  const base = 'https://zh.wikipedia.org'
+  assert.equal(searchResultKey(`${base}/zh/孙宇晨`), searchResultKey(`${base}/zh-hans/孙宇晨`))
+  assert.equal(searchResultKey(`${base}/zh/孙宇晨`), searchResultKey(`${base}/zh-cn/孙宇晨`))
+  assert.notEqual(searchResultKey(`${base}/zh/孙宇晨`), searchResultKey(`${base}/en/Sun_Yuchen`))
+  assert.equal(searchResultKey('https://www.example.com/a/?utm_source=x#top'), searchResultKey('https://example.com/a'))
+  assert.notEqual(searchResultKey('https://example.com/a'), searchResultKey('https://example.com/b'))
+  // 实测同一篇世界新闻网文章被 Tavily 返回两次，第二条多带 from=wj_rankbreaknews。
+  const article = 'https://www.worldjournal.com/wj/story/121344/9722873'
+  assert.equal(searchResultKey(`${article}?zh-cn=`), searchResultKey(`${article}?from=wj_rankbreaknews&zh-cn=`))
+  const results = [
+    { title: '孙', url: `${article}?zh-cn=`, snippet: 'a' },
+    { title: '孙', url: `${article}?from=wj_rankbreaknews&zh-cn=`, snippet: 'b' },
+    { title: '甲', url: `${base}/zh/甲`, snippet: 'c' },
+    { title: '甲', url: `${base}/zh-hans/甲`, snippet: 'd' },
+    { title: '甲', url: `${base}/zh-cn/甲`, snippet: 'e' },
+    { title: '一', url: 'https://example.com/one', snippet: 'f' },
+    { title: '二', url: 'https://example.org/two', snippet: 'g' },
+  ]
+  assert.deepEqual(dedupeResults(results, 3).map(result => result.url), [`${article}?zh-cn=`, `${base}/zh/甲`, 'https://example.com/one'])
+  assert.equal(dedupeResults(results, 10).length, 4)
+})
+
+test('搜索取回八条再去重到三条，缓存命中不重复请求也不扣次数', async () => {
+  let calls = 0
+  const payload = { results: [
+    { title: '甲', url: 'https://zh.wikipedia.org/zh/甲', content: 'a' },
+    { title: '甲', url: 'https://zh.wikipedia.org/zh-hans/甲', content: 'b' },
+    { title: '甲', url: 'https://zh.wikipedia.org/zh-cn/甲', content: 'c' },
+    { title: '一', url: 'https://example.com/one', content: 'd' },
+    { title: '二', url: 'https://example.org/two', content: 'e' },
+    { title: '本机', url: 'http://127.0.0.1/private' },
+  ] }
+  const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async (_url, init) => {
+    calls++
+    assert.equal(JSON.parse(String(init?.body)).max_results, 8)
+    return Response.json(payload)
+  } })
+  const raw = await search.execute({ query: '甲' }, context())
+  const output = JSON.parse(raw)
+  assert.deepEqual(output.results.map((result: { url: string }) => result.url), [new URL('https://zh.wikipedia.org/zh/甲').href, 'https://example.com/one', 'https://example.org/two'])
+  assert.equal(await search.execute({ query: ' 甲 ' }, context()), raw)
+  assert.equal(calls, 1)
+  await search.execute({ query: '乙' }, context())
+})
+
+test('搜索按状态码分类错误，5xx 重试一次后恢复', async () => {
+  let calls = 0
+  const [flaky] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => {
+    calls++
+    return calls === 1 ? new Response('down', { status: 503 }) : Response.json({ results: [] })
+  } })
+  assert.deepEqual(JSON.parse(await flaky.execute({ query: '甲' }, context())).results, [])
+  assert.equal(calls, 2)
+  const [down] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => new Response('', { status: 502 }) })
+  await assert.rejects(down.execute({ query: '甲' }, context()), (error: unknown) => error instanceof ToolExecutionError && error.code === 'search_unavailable')
+  const [limited] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => new Response('', { status: 429 }) })
+  await assert.rejects(limited.execute({ query: '甲' }, context()), (error: unknown) => error instanceof ToolExecutionError && error.code === 'search_rate_limited')
+  const [denied] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => new Response('', { status: 401 }) })
+  await assert.rejects(denied.execute({ query: '甲' }, context()), (error: unknown) => error instanceof ToolExecutionError && error.code === 'search_auth_failed')
 })
 
 test('搜索响应在流式读取时限制大小', async () => {
@@ -154,9 +240,41 @@ test('抓取检查 robots，返回正文，拒绝超出次数', async () => {
   assert.equal(result.title, '测试文档')
   assert.equal(result.text, '可核查的正文。')
   assert.equal(result.truncated, false)
-  await fetchPage.execute({ url: pageUrl }, context())
-  await fetchPage.execute({ url: pageUrl }, context())
-  await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /上限 3/)
+  for (let i = 2; i <= 5; i++) await fetchPage.execute({ url: `${pageUrl}?page=${i}` }, context())
+  await assert.rejects(fetchPage.execute({ url: `${pageUrl}?page=6` }, context()), /上限 5/)
+})
+
+test('读取官网入口后可用返回的同源栏目链接读取证据', async () => {
+  const entry = 'https://example.com/school'
+  const home = entry + '/'
+  const introduction = home + 'about.htm?tab=staff&sort=asc'
+  const html = `<nav>
+    <a data-href="fake.htm" href="about.htm?tab=staff&amp;sort=asc#staff"><span>学院简介</span></a>
+    <a href='about.htm?tab=staff&amp;sort=asc'>重复入口</a>
+    <a href=/faculty.htm>师资队伍</a>
+    <a href="#top">本页</a>
+    <a href="https://example.org/">外站</a>
+    <a href="https://user:pass@example.com/">带凭据</a>
+  </nav>
+  <!-- <a href="comment.htm">注释</a> -->
+  <script>const link = '<a href="script.htm">脚本</a>'</script>
+  <main>欢迎访问学院官网</main>`
+  const requests: string[] = []
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture', readPage: async (url) => {
+    requests.push(url)
+    if (url.endsWith('/robots.txt')) return { url, status: 404, contentType: '', text: '' }
+    if (url === entry) return { url: home, status: 301, contentType: '', text: '' }
+    const text = url === home ? html : '<main>学院现有专任教师 90 人。</main>'
+    return { url, status: 200, contentType: 'text/html', text }
+  } })
+  const homepage = JSON.parse(await fetchPage.execute({ url: entry }, context()))
+  assert.deepEqual(homepage.links, [
+    { label: '学院简介', url: introduction },
+    { label: '师资队伍', url: 'https://example.com/faculty.htm' },
+  ])
+  const detail = JSON.parse(await fetchPage.execute({ url: homepage.links[0].url }, context()))
+  assert.equal(detail.text, '学院现有专任教师 90 人。')
+  assert.deepEqual(requests, ['https://example.com/robots.txt', entry, home, 'https://example.com/robots.txt', introduction])
 })
 
 test('robots 拒绝或无法确认时，不读取正文', async () => {
@@ -211,10 +329,9 @@ test('正常跳转在同一次读取内跟随，只计一次尝试并返回实�
   assert.match(result.text, /正文 https:\/\/example.com\/docs\//)
   assert.equal(attempts, 1)
   assert.deepEqual(requests, ['https://example.com/robots.txt', pageUrl, 'https://example.com/docs/'])
-  await fetchPage.execute({ url: pageUrl }, context())
-  await fetchPage.execute({ url: pageUrl }, context())
+  for (let i = 2; i <= 5; i++) await fetchPage.execute({ url: pageUrl }, context())
   await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), errorCode('read_limit'))
-  assert.equal(attempts, 3)
+  assert.equal(attempts, 5)
 })
 
 test('跨站跳转重新检查目标站 robots，被禁止时报 redirect_blocked 且不读取目标正文', async () => {
@@ -291,6 +408,39 @@ test('Agent 接通搜索、抓取和最终回答，过程保留工具消息', as
   toolResults.forEach(message => assert.doesNotThrow(() => JSON.parse(message.content)))
 })
 
+test('最后一步移除工具，正文全失败时用搜索摘要给出日期', async () => {
+  const toolsPerCall: number[] = []
+  let calls = 0
+  const llm: Llm = { async complete(input) {
+    calls++
+    toolsPerCall.push(input.tools.length)
+    if (calls === 1) return { toolCalls: [{ id: 's1', name: 'web_search', arguments: { query: '2025 年五一 放假 补班' } }] }
+    if (calls < 8) return { toolCalls: [{ id: `f${calls}`, name: 'web_fetch', arguments: { url: 'https://example.com/notice' } }] }
+    return { content: '2025 年五一 5 月 1 日至 5 日放假，共 5 天；4 月 27 日（星期日）补班。仅据搜索摘要 [来源](https://example.com/notice)' }
+  } }
+  const [search, fetchPage] = createWebTools({
+    apiKey: 'fixture-key',
+    searchFetch: async () => Response.json({ results: [{
+      title: '2025 年放假安排',
+      url: 'https://example.com/notice',
+      content: '2025 年五一：5 月 1 日至 5 日放假调休，共 5 天。4 月 27 日（星期日）上班补班。',
+    }] }),
+    readPage: async url => url.endsWith('/robots.txt')
+      ? { url, status: 404, contentType: '', text: '' }
+      : { url, status: 503, contentType: 'text/html', text: '' },
+  })
+  const agent = new Agent({ llm, tools: [search, fetchPage] })
+
+  const answer = await agent.run('2025 年五一什么时候放假，哪天补班')
+
+  assert.match(answer, /5 月 1 日至 5 日/)
+  assert.match(answer, /4 月 27 日/)
+  assert.match(answer, /仅据搜索摘要/)
+  assert.equal(calls, 8)
+  assert.deepEqual(toolsPerCall.slice(0, 7).every(count => count > 0), true)
+  assert.equal(toolsPerCall.at(-1), 0)
+})
+
 test('工具失败进入会话，模型能看到失败并说明限制', async () => {
   let calls = 0
   const llm: Llm = { async complete({ messages }) {
@@ -310,6 +460,19 @@ test('CLI 帮助、空问题与缺少配置无需联网，终端控制字符被�
   assert.throws(() => execFileSync(process.execPath, [cli, '问题'], { env, stdio: 'pipe' }), (error: any) => /缺少 DEEPSEEK_API_KEY/.test(error.stderr.toString()))
   assert.throws(() => execFileSync(process.execPath, [cli, ' '], { env: { ...env, DEEPSEEK_API_KEY: 'fixture', DEEPSEEK_MODEL: 'fixture', TAVILY_API_KEY: 'fixture' }, stdio: 'pipe' }), (error: any) => /非空文本/.test(error.stderr.toString()))
   assert.equal(terminalText('\x1b[31m正文\x1b[0m\x07\n来源'), '正文\n来源')
+})
+
+test('模型 API 仅对本机 Agent2API 的 /v1 允许 HTTP', () => {
+  const args = ['--input-type=module', '-e', "import { loadCliConfig } from './src/cli.ts'; loadCliConfig()"]
+  const config = (url: string) => execFileSync(process.execPath, args, {
+    env: { DEEPSEEK_API_KEY: 'fixture', DEEPSEEK_MODEL: 'fixture', TAVILY_API_KEY: 'fixture', DEEPSEEK_BASE_URL: url },
+    stdio: 'pipe',
+  })
+  config('http://127.0.0.1:3065/v1')
+  config('https://example.invalid/v1')
+  for (const url of ['http://example.invalid/v1', 'http://127.0.0.1:3066/v1', 'http://127.0.0.1:3065/v2']) {
+    assert.throws(() => config(url), /模型 API 地址/)
+  }
 })
 
 test('CLI 在等待模型时收到 Ctrl+C 以 130 退出', { timeout: 5000 }, async (t) => {

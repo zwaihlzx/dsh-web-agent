@@ -161,7 +161,7 @@ export async function chat(
 
 export async function main(args = process.argv.slice(2)): Promise<void> {
   if (args.includes('--help') || args.includes('-h')) {
-    console.log('用法：npm run chat\n恢复：npm run chat -- --resume <会话ID>\n需要 DEEPSEEK_API_KEY、DEEPSEEK_MODEL、TAVILY_API_KEY，可用 .env 配置。\n每轮最多搜索 2 次、读取 3 页、模型 8 步，总时限 120 秒。\n/trace 浏览本次会话的工具调用；/trace 编号 直接查看参数、结果或错误。\n/exit 退出；生成中 Ctrl+C 取消本轮；空闲时 Ctrl+C 退出；Ctrl+D 结束输入。')
+    console.log('用法：npm run chat\n恢复：npm run chat -- --resume <会话ID>\n需要 DEEPSEEK_API_KEY、DEEPSEEK_MODEL、TAVILY_API_KEY，可用 .env 配置。\n每轮最多搜索 4 次、读取 5 次、模型 8 步（最后一步只作答），总时限 120 秒。\n/trace 浏览本次会话的工具调用；/trace 编号 直接查看参数、结果或错误。\n/exit 退出；生成中 Ctrl+C 取消本轮；空闲时 Ctrl+C 退出；Ctrl+D 结束输入。')
     return
   }
   let resumeId: string | undefined

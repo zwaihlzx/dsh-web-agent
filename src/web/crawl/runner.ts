@@ -4,11 +4,11 @@ import { publicUrl, readPublicPage } from '../http.ts'
 import { robotsAllows } from '../content.ts'
 import { createCrawlBrowser } from './browser.ts'
 import { CrawlLog, createCrawlTask, loadCrawlTask, lockCrawlTask } from './store.ts'
-import { canonicalOf, extractPaginationLinks, extractScopedLinks, inScope } from './discover.ts'
+import { canonicalOf, extractPaginationLinks, extractScopedLinks, inScope, normalizeLink } from './discover.ts'
 import { extractPageContent, looksLikeDetail } from './extract.ts'
 import { crawlDefaults } from './types.ts'
 import type {
-  CrawlBudget, CrawlScopeSpec, CrawlTask, FailedPage, PageRecord, SkippedPage,
+  CrawlBudget, CrawlScopeSpec, CrawlTask, FailedPage, FetchedPage, PageRecord, SkippedPage,
 } from './types.ts'
 
 export interface CrawlRunnerOptions {
@@ -36,6 +36,15 @@ interface QueueItem {
 
 type RobotsEntry = { status: number; text: string; contentType: string } | undefined
 
+/** 内容身份键：与发现阶段的归一化规则一致，避免同页异形绕过去重。 */
+function dedupeKey(value: string): string {
+  try {
+    return normalizeLink(value, new URL(value)) ?? value
+  } catch {
+    return value
+  }
+}
+
 export class CrawlRunner {
   private readonly log: CrawlLog
   readonly id: string
@@ -45,6 +54,8 @@ export class CrawlRunner {
   private readonly browser?: ReturnType<typeof createCrawlBrowser>
   private readonly onProgress?: (summary: CrawlSummaryView) => void
   private readonly knownUrls = new Map<string, 'pending' | PageRecord>()
+  /** 已保存正文的身份索引：实际读取地址与声明的 canonical 都指向同一记录。 */
+  private readonly owners = new Map<string, FetchedPage>()
   private readonly queue: QueueItem[] = []
   private readonly lastRequestAt = new Map<string, number>()
   private summary: CrawlSummaryView = { discovered: 0, fetched: 0, skipped: 0, failed: 0 }
@@ -91,7 +102,10 @@ export class CrawlRunner {
     for (const { payload } of task.events) {
       if (payload.type === 'page/result') {
         this.knownUrls.set(payload.url, payload.record)
-        if (payload.record.status === 'fetched') this.knownUrls.set(payload.record.url, payload.record)
+        if (payload.record.status === 'fetched') {
+          this.knownUrls.set(payload.record.url, payload.record)
+          this.registerOwner(payload.record)
+        }
         this.bump(payload.record.status)
       } else if (payload.type === 'page/discovered' && !this.knownUrls.has(payload.url)) {
         this.knownUrls.set(payload.url, 'pending')
@@ -176,6 +190,10 @@ export class CrawlRunner {
     this.knownUrls.set(item.url, 'pending')
     this.log.append({ type: 'page/discovered', url: item.url, ...(item.foundFrom ? { foundFrom: item.foundFrom } : {}) })
     this.summary.discovered++
+    if (this.owners.has(dedupeKey(item.url))) {
+      this.settle(item, this.skip(item, 'duplicate'))
+      return
+    }
     this.queue.push(item)
   }
 
@@ -185,6 +203,11 @@ export class CrawlRunner {
     signal: AbortSignal,
   ): Promise<void> {
     const url = new URL(item.url)
+    if (this.owners.has(dedupeKey(item.url))) {
+      // 该地址的正文已由另一变体保存，不再发起页面请求。
+      this.settle(item, this.skip(item, 'duplicate'))
+      return
+    }
     const rules = await robots(url, signal)
     signal.throwIfAborted()
     if (!rules) {
@@ -273,34 +296,47 @@ export class CrawlRunner {
     } catch {
       canonical = null
     }
-    if (canonical && canonical !== item.url && inScope(canonical, this.scope)) {
-      const canonicalState = this.knownUrls.get(canonical)
-      if (canonicalState !== undefined && canonicalState !== 'pending') {
-        // 原版已有终态:已读到正文才丢副本;原版失败时副本就是仅存的正文来源,不能丢。
-        this.settle(item, this.skip(item, 'duplicate'))
-        return
-      }
-      if (canonicalState === 'pending') {
-        // 原版还在队列里:取消它(副本即将以规范地址落库,原版再抓一次只会重复)。
-        this.knownUrls.set(canonical, this.skip({ url: canonical }, 'duplicate'))
-      }
-      pageUrl = canonical
+    const pageKey = dedupeKey(pageUrl)
+    if (canonical && (!inScope(canonical, this.scope) || dedupeKey(canonical) === pageKey)) {
+      canonical = null
+    }
+    const identityUrl = canonical ?? pageUrl
+    if (this.owners.has(dedupeKey(identityUrl))) {
+      // 同一内容已有成功读取的变体：副本只记重复，引用保持在已读地址上。
+      this.settle(item, this.skip(item, 'duplicate'))
+      return
     }
 
     const content = extractPageContent(html, pageUrl)
     this.discoverLinks(html, pageUrl)
-    if (!looksLikeDetail(content)) {
+    if (!looksLikeDetail(content, identityUrl)) {
       const needsBrowser = !this.browser && !content.text.trim() && /<script\b/i.test(html)
       this.settle(item, this.skip(item, needsBrowser ? 'js_required' : 'navigation_page'))
       return
     }
-    this.settle(item, {
+    const record: FetchedPage = {
       url: pageUrl,
       ...(item.foundFrom ? { foundFrom: item.foundFrom } : {}),
+      ...(canonical ? { canonicalUrl: canonical } : {}),
       status: 'fetched',
       content,
       fetchedAt: new Date().toISOString(),
-    })
+    }
+    this.settle(item, record)
+    this.registerOwner(record)
+    if (canonical && this.knownUrls.get(canonical) === 'pending') {
+      // 原版尚未读取：正文已由当前变体保存，原版不再请求。
+      this.settle({ url: canonical }, this.skip({ url: canonical }, 'duplicate'))
+    }
+  }
+
+  private registerOwner(record: FetchedPage): void {
+    const actual = dedupeKey(record.url)
+    if (!this.owners.has(actual)) this.owners.set(actual, record)
+    if (record.canonicalUrl) {
+      const canonical = dedupeKey(record.canonicalUrl)
+      if (!this.owners.has(canonical)) this.owners.set(canonical, record)
+    }
   }
 
   private discoverLinks(html: string, pageUrl: string): void {

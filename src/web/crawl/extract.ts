@@ -128,7 +128,7 @@ function isolateMain(html: string): string {
  * 链接密度与查询参数是聚合页信号：正文里链接行占多数、或 URL 带 id/site/p 等参数
  * （HN 的 /from?site=、/user?id= 是评论流，字数达标也不是内容详情）。
  */
-export function looksLikeDetail(content: PageContent): boolean {
+export function looksLikeDetail(content: PageContent, identityUrl = content.sourceUrl ?? ''): boolean {
   const text = content.text
   const words = text.replace(/\s+/g, '').length
   const lines = text.split('\n').filter(line => line.trim())
@@ -140,7 +140,7 @@ export function looksLikeDetail(content: PageContent): boolean {
   if (linked / lines.length >= 0.6) return false
   // 查询参数值为标识符而非数字的是用户/来源聚合页(/user?id=name、/from?site=host);
   // item?id=123 这类数字 id 才是内容详情。
-  const match = /[?&](id|user|site|author|from)=([^&]+)/i.exec(content.sourceUrl ?? '')
+  const match = /[?&](id|user|site|author|from)=([^&]+)/i.exec(identityUrl)
   if (match && !/^\d+$/.test(match[2])) return false
   return true
 }

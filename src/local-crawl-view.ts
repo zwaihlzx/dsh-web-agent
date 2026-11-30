@@ -43,6 +43,7 @@ export function crawlReportMarkdown(view: ReturnType<typeof crawlView>): string 
       const { title, section, publishedAt, text, tables, attachments } = page.content
       lines.push(`### ${title || page.url}`, '')
       lines.push(`- 网址：${page.url}`)
+      if (page.canonicalUrl && page.canonicalUrl !== page.url) lines.push(`- 规范地址：${page.canonicalUrl}`)
       if (page.foundFrom) lines.push(`- 发现自：${page.foundFrom}`)
       if (section) lines.push(`- 栏目：${section}`)
       if (publishedAt) lines.push(`- 日期：${publishedAt.slice(0, 10)}`)

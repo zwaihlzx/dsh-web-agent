@@ -69,6 +69,8 @@ export interface FetchedPage extends DiscoveredPage {
   content: PageContent
   /** 抓取完成时间(ISO)。 */
   fetchedAt: string
+  /** 页面声明的规范地址；仅用于去重，引用仍使用实际读取的 url。 */
+  canonicalUrl?: string
 }
 
 export interface SkippedPage extends DiscoveredPage {

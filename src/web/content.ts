@@ -1,13 +1,40 @@
 import type { PdfPage } from './pdf.ts'
+import { publicUrl } from './http.ts'
 
-export function extractPage(html: string): { title: string; text: string } {
+type PageLink = { label: string; url: string }
+
+export function extractPage(html: string, pageUrl: string): { title: string; text: string; links: PageLink[] } {
   const title = clean(/<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1] ?? '').slice(0, 200)
   // shortcut: static HTML extraction only; use a maintained parser when complex pages become a requirement.
   const text = clean(html
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<(script|style|nav|footer|header|noscript|head|title)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
     .replace(/<(?:br|\/p|\/div|\/h[1-6]|\/li|\/section|\/article)\b[^>]*>/gi, '\n'))
-  return { title, text }
+  return { title, text, links: extractPageLinks(html, pageUrl) }
+}
+
+function extractPageLinks(html: string, pageUrl: string): PageLink[] {
+  let base: URL
+  try { base = publicUrl(pageUrl) } catch { return [] }
+  const seen = new Set([base.href])
+  const links: PageLink[] = []
+  let remaining = 2000
+  const markup = html.replace(/<!--[\s\S]*?-->|<(script|style|template)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+  for (const match of markup.matchAll(/<a(?=\s)[^>]*?\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))[^>]*>([\s\S]*?)<\/a\s*>/gi)) {
+    const label = clean(match[4]).slice(0, 80)
+    if (!label) continue
+    let url: URL
+    try { url = publicUrl(new URL(clean(match[1] ?? match[2] ?? match[3]), base).href) } catch { continue }
+    if (url.origin !== base.origin || seen.has(url.href)) continue
+    const link = { label, url: url.href }
+    const size = JSON.stringify(link).length + 1
+    if (size > remaining) continue
+    remaining -= size
+    links.push(link)
+    seen.add(url.href)
+    if (links.length === 16) break
+  }
+  return links
 }
 
 function clean(value: string): string {
@@ -81,7 +108,7 @@ function robotsPath(value: string): string {
 }
 
 export function pageJson(source: { url: string; requestedUrl?: string; title: string } & (
-  { text: string } | { pages: readonly PdfPage[] }
+  { text: string; links?: readonly PageLink[] } | { pages: readonly PdfPage[] }
 )): string {
   const { url, requestedUrl, title } = source
   const pageStarts: { page: number; offset: number }[] = []
@@ -95,16 +122,25 @@ export function pageJson(source: { url: string; requestedUrl?: string; title: st
   } else {
     fullText = source.text
   }
-  const serialize = (text: string) => JSON.stringify({
+  const linkList = 'links' in source ? source.links : undefined
+  const serialize = (text: string, links: typeof linkList) => JSON.stringify({
     url, requestedUrl, title, text,
+    ...(links?.length ? { links } : {}),
     ...('pages' in source ? { pdf: true, pages: pageStarts.filter(({ offset }) => offset < text.length).map(({ page }) => page) } : {}),
     truncated: text.length < fullText.length,
+    ...(links !== linkList ? { linksTruncated: true } : {}),
   })
+  let links = linkList
   let text = fullText.slice(0, 6000)
-  let result = serialize(text)
+  // Keep a small body reserve: if links alone squeeze it out, drop links first instead of text.
+  const reserve = Math.min(1000, fullText.length)
+  if (links?.length && serialize(fullText.slice(0, reserve), links).length > 12_000) links = undefined
+  let result = serialize(text, links)
   while (result.length > 12_000) {
-    text = text.slice(0, Math.floor(text.length * 0.8))
-    result = serialize(text)
+    if (text.length) text = text.slice(0, Math.floor(text.length * 0.8))
+    else if (links?.length) links = undefined
+    else break
+    result = serialize(text, links)
   }
   return result
 }

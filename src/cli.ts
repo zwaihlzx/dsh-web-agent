@@ -39,8 +39,9 @@ export function loadCliConfig() {
     if (!process.env[key]?.trim()) throw new Error(`缺少 ${key}，请按 .env.example 配置`)
   }
   const baseUrl = new URL(process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1')
-  if (baseUrl.protocol !== 'https:' || baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash) {
-    throw new Error('模型 API 地址必须是不带凭据、查询参数或片段的 HTTPS URL')
+  const localGateway = baseUrl.origin === 'http://127.0.0.1:3065' && /^\/v1\/?$/.test(baseUrl.pathname)
+  if ((!localGateway && baseUrl.protocol !== 'https:') || baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash) {
+    throw new Error('模型 API 地址须为 HTTPS 或本机 Agent2API 地址，且不能带凭据、查询参数或片段')
   }
 
   return {
@@ -56,7 +57,7 @@ export function loadCliConfig() {
 
 export async function main(args = process.argv.slice(2)): Promise<void> {
   if (args.includes('--help') || args.includes('-h')) {
-    console.log('用法：npm start -- "你的问题"\n或 npm start 后输入问题。\n需要 DEEPSEEK_API_KEY、DEEPSEEK_MODEL、TAVILY_API_KEY；可用项目目录下的 .env 配置。\n每次运行一个任务，最多搜索 2 次、读取 3 页、模型 8 轮；总时限 120 秒。')
+    console.log('用法：npm start -- "你的问题"\n或 npm start 后输入问题。\n需要 DEEPSEEK_API_KEY、DEEPSEEK_MODEL、TAVILY_API_KEY；可用项目目录下的 .env 配置。\n每次运行一个任务，最多搜索 4 次、读取 5 次、模型 8 轮（最后一步只作答）；总时限 120 秒。')
     return
   }
   const { llm, webOptions } = loadCliConfig()
