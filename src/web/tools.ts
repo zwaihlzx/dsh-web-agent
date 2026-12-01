@@ -149,19 +149,23 @@ export function createWebTools(options: {
     }
   }
 
-  // A same-origin robots redirect is followed once; cross-origin hops keep the rules unconfirmed.
+  // Follow robots.txt redirects (RFC 9309 §2.3.1.2), including across hosts, up to the same
+  // hop budget as page fetches. Each hop is re-validated by readPublicPage.
   async function readRobots(target: URL, signal: AbortSignal): Promise<PageResponse> {
-    const initial = new URL('/robots.txt', target)
-    let page = await readWithRetry(initial.href, signal)
-    if (page.status < 300 || page.status >= 400 || page.url === initial.href) return page
-    let next: URL
-    try { next = publicUrl(page.url) } catch {
-      throw new ToolExecutionError('site_rules_unavailable', 'robots.txt 跳转到无效地址，无法确认访问规则')
+    let next = new URL('/robots.txt', target)
+    for (let hop = 0; ; hop++) {
+      const page = await readWithRetry(next.href, signal)
+      const redirected = page.status >= 300 && page.status < 400 && page.url !== next.href
+      if (!redirected) return page
+      if (hop >= maxRedirects) {
+        throw new ToolExecutionError('site_rules_unavailable', `robots.txt 跳转超过 ${maxRedirects} 次，无法确认访问规则`)
+      }
+      try {
+        next = publicUrl(page.url)
+      } catch {
+        throw new ToolExecutionError('site_rules_unavailable', 'robots.txt 跳转到无效地址，无法确认访问规则')
+      }
     }
-    if (next.origin !== target.origin) {
-      throw new ToolExecutionError('site_rules_unavailable', 'robots.txt 跳转到其他站点，无法确认访问规则')
-    }
-    return await readWithRetry(next.href, signal)
   }
 
   async function readSource(url: URL, signal: AbortSignal): Promise<string> {
@@ -182,12 +186,16 @@ export function createWebTools(options: {
           throw new ToolExecutionError('site_rules_unavailable',
             `${prefix}robots.txt 读取失败，无法确认访问规则：${error instanceof Error ? error.message : String(error)}`)
         }
-        const confirmed = (robots.status === 200 && /^text\/plain\b/i.test(robots.contentType))
-          || robots.status === 404 || robots.status === 410
-        if (confirmed) robotsCache.set(target.origin, { at: Date.now(), page: robots })
+        // RFC 9309: a 200 (parseable rules) or any 4xx ("no robots.txt") is a definitive answer
+        // and gets cached; 5xx and network failures stay uncached so a later path retries.
+        const definitive = robots.status === 200 || (robots.status >= 400 && robots.status < 500)
+        if (definitive) robotsCache.set(target.origin, { at: Date.now(), page: robots })
       }
-      if (robots.status !== 404 && robots.status !== 410) {
-        if (robots.status !== 200 || !/^text\/plain\b/i.test(robots.contentType)) {
+      if (robots.status >= 500) {
+        throw new ToolExecutionError('site_rules_unavailable', `${prefix}robots.txt 服务器错误（HTTP ${robots.status}），停止抓取`)
+      }
+      if (robots.status < 400) {
+        if (robots.status !== 200) {
           throw new ToolExecutionError('site_rules_unavailable', `${prefix}无法确认 robots.txt 访问规则（HTTP ${robots.status}），停止抓取`)
         }
         if (!robotsAllows(robots.text, target)) {
@@ -197,6 +205,7 @@ export function createWebTools(options: {
             : new ToolExecutionError('site_blocked', 'robots.txt 禁止抓取该路径')
         }
       }
+      // robots.status in [400, 500): RFC 9309 §2.3.1.3 — no robots.txt, so the page may be fetched.
       let page: PageResponse
       try {
         page = await readWithRetry(target.href, signal)

@@ -123,15 +123,15 @@ test('公网传输：可选 HTTPS DNS 只回退代理地址，仍拒绝非公网
   assert.equal(network.requests, 1)
 })
 
-test('公网传输：声明超大或实际流式读取超过 1 MB 时停止', async (t) => {
+test('公网传输：声明超大或实际流式读取超过 8 MB 时停止', async (t) => {
   const network = mockNetwork(t)
-  network.headers['content-length'] = '1000001'
-  await assert.rejects(readPublicPage('https://fixture.invalid/', new AbortController().signal), /1 MB/)
+  network.headers['content-length'] = '8000001'
+  await assert.rejects(readPublicPage('https://fixture.invalid/', new AbortController().signal), /8 MB/)
   assert.equal(network.responses[0].destroyed, true)
 
   delete network.headers['content-length']
-  network.chunks = [Buffer.alloc(600_000), Buffer.alloc(400_001)]
-  await assert.rejects(readPublicPage('https://fixture.invalid/', new AbortController().signal), /1 MB/)
+  network.chunks = [Buffer.alloc(4_000_000), Buffer.alloc(4_000_001)]
+  await assert.rejects(readPublicPage('https://fixture.invalid/', new AbortController().signal), /8 MB/)
   assert.equal(network.responses[1].destroyed, true)
 })
 

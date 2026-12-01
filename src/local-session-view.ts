@@ -34,7 +34,7 @@ const statusRank = { snippet: 0, error: 1, read: 2 } as const
 const readIssueMessages: Record<string, string> = {
   read_limit: '本轮读取次数已用完，这份资料没有尝试读取。下一问可以把这份链接单独发给助手。',
   read_timeout: '网站在 15 秒内没有返回完整内容，读取超时。可以稍后再试，或手动打开原文。',
-  page_too_large: '这份资料超过 1 MB 的读取上限，没有读取。可以手动打开原文，或换一个更短的页面。',
+  page_too_large: '这份资料超过 8 MB 的读取上限，没有读取。可以手动打开原文，或换一个更短的页面。',
   redirect_blocked: '网页跳转到了不允许读取的地址（网站规则禁止或不是公网地址），已停止读取。可以手动打开原文。',
   redirect_limit: '网页连续跳转次数过多，已停止读取。可以手动打开原文，或换一个链接。',
   address_blocked: '这个地址指向非公网地址，助手不会读取。请换一个公开来源。',

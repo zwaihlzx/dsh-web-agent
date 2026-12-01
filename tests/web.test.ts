@@ -324,7 +324,7 @@ test('重复读取被 robots 明确禁止的同一 URL 时直接短路', async (
   assert.equal(attempts, 1)
 })
 
-test('robots 同源跳转最多跟随一次，跨源跳转不读取正文', async () => {
+test('robots 同源跳转跟随，返回规则后按规则判定', async () => {
   const requests: string[] = []
   const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
     requests.push(url)
@@ -339,14 +339,39 @@ test('robots 同源跳转最多跟随一次，跨源跳转不读取正文', asyn
   const result = JSON.parse(await fetchPage.execute({ url: pageUrl }, context()))
   assert.equal(result.text, '正文可读。')
   assert.deepEqual(requests, ['https://example.com/robots.txt', 'https://example.com/robots-moved.txt', pageUrl])
+})
 
-  const crossRequests: string[] = []
-  const [, crossPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
-    crossRequests.push(url)
-    return { url: 'https://other.example/robots.txt', status: 301, contentType: '', text: '' }
+test('robots 跨源跳转跟随，最终 404 视为无规则放行', async () => {
+  const requests: string[] = []
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    requests.push(url)
+    if (url === 'https://example.com/robots.txt') {
+      return { url: 'https://other.example/robots.txt', status: 301, contentType: '', text: '' }
+    }
+    if (url === 'https://other.example/robots.txt') {
+      return { url, status: 404, contentType: '', text: '' }
+    }
+    return { url, status: 200, contentType: 'text/html', text: '<main>正文可读。</main>' }
   } })
-  await assert.rejects(crossPage.execute({ url: pageUrl }, context()), errorCode('site_rules_unavailable'))
-  assert.deepEqual(crossRequests, ['https://example.com/robots.txt'])
+  const result = JSON.parse(await fetchPage.execute({ url: pageUrl }, context()))
+  assert.equal(result.text, '正文可读。')
+  assert.deepEqual(requests, ['https://example.com/robots.txt', 'https://other.example/robots.txt', pageUrl])
+})
+
+test('robots 跳转超过三次时视为无法确认', async () => {
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async url => ({
+    url: `${url}/x`, status: 301, contentType: '', text: '',
+  }) })
+  await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), errorCode('site_rules_unavailable'))
+})
+
+test('robots 返回 4xx 时按 RFC 视为无规则，放行', async () => {
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    if (url.endsWith('/robots.txt')) return { url, status: 403, contentType: 'text/html', text: 'forbidden' }
+    return { url, status: 200, contentType: 'text/html', text: '<main>公开正文。</main>' }
+  } })
+  const result = JSON.parse(await fetchPage.execute({ url: pageUrl }, context()))
+  assert.equal(result.text, '公开正文。')
 })
 
 test('读取失败按 HTTP、正文类型和 PDF 工具分型', async () => {
@@ -405,17 +430,24 @@ test('读取官网入口后可用返回的同源栏目链接读取证据', async
   assert.deepEqual(requests, ['https://example.com/robots.txt', entry, home, introduction])
 })
 
-test('robots 拒绝或无法确认时，不读取正文', async () => {
-  for (const policy of [{ status: 200, contentType: 'text/plain', text: 'User-agent: *\nDisallow: /' }, { status: 503, contentType: 'text/plain', text: '' }]) {
-    let calls = 0
-    const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
-      calls++
-      assert(url.endsWith('/robots.txt'))
-      return { url, ...policy }
-    } })
-    await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /robots/)
-    assert.equal(calls, 1)
-  }
+test('robots 明确禁止或服务器错误时拒绝，不重试', async () => {
+  let disallowCalls = 0
+  const [, disallowed] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    disallowCalls++
+    assert(url.endsWith('/robots.txt'))
+    return { url, status: 200, contentType: 'text/plain', text: 'User-agent: *\nDisallow: /' }
+  } })
+  await assert.rejects(disallowed.execute({ url: pageUrl }, context()), /robots/)
+  assert.equal(disallowCalls, 1)
+
+  let serverErrorCalls = 0
+  const [, serverError] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    serverErrorCalls++
+    assert(url.endsWith('/robots.txt'))
+    return { url, status: 503, contentType: 'text/plain', text: '' }
+  } })
+  await assert.rejects(serverError.execute({ url: pageUrl }, context()), /robots/)
+  assert.equal(serverErrorCalls, 1)
 })
 
 test('同一任务复用已确认的 robots 规则，但仍逐路径检查', async () => {
@@ -445,6 +477,21 @@ test('无法确认的 robots 规则不进入缓存，下一次仍重新确认', 
   await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /HTTP 503/)
   await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /HTTP 503/)
   assert.equal(robotsCalls, 2)
+})
+
+test('robots 返回 200 但 Content-Type 不是 text/plain 时，仍按正文解析规则', async () => {
+  const requests: string[] = []
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    requests.push(url)
+    if (url.endsWith('/robots.txt')) {
+      return { url, status: 200, contentType: 'text/html', text: 'User-agent: *\nDisallow: /private' }
+    }
+    return { url, status: 200, contentType: 'text/html', text: '<main>公开正文。</main>' }
+  } })
+  const result = JSON.parse(await fetchPage.execute({ url: pageUrl }, context()))
+  assert.equal(result.text, '公开正文。')
+  await assert.rejects(fetchPage.execute({ url: 'https://example.com/private/x' }, context()), errorCode('site_blocked'))
+  assert.equal(requests.filter(url => url.endsWith('/robots.txt')).length, 1)
 })
 
 test('抓取的跳转、HTTP 错误和非文本页面不会冒充成功', async () => {

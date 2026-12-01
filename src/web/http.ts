@@ -102,10 +102,10 @@ export async function readPublicPage(value: string, signal: AbortSignal, allowFa
         resolve({ url: url.href, status, contentType: '', text: '', location: incoming.headers.location })
         return
       }
-      const maxBytes = 1_000_000
+      const maxBytes = 8_000_000
       if (Number(incoming.headers['content-length'] ?? 0) > maxBytes) {
         incoming.destroy()
-        reject(new ToolExecutionError('page_too_large', '网页超过 1 MB 限制'))
+        reject(new ToolExecutionError('page_too_large', '网页超过 8 MB 限制'))
         return
       }
       const chunks: Buffer[] = []
@@ -114,7 +114,7 @@ export async function readPublicPage(value: string, signal: AbortSignal, allowFa
       incoming.on('data', (chunk: Buffer) => {
         size += chunk.length
         if (size > maxBytes) {
-          incoming.destroy(new ToolExecutionError('page_too_large', '网页超过 1 MB 限制'))
+          incoming.destroy(new ToolExecutionError('page_too_large', '网页超过 8 MB 限制'))
           return
         }
         chunks.push(chunk)
