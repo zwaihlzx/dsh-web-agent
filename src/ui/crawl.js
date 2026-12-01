@@ -1,5 +1,6 @@
 import { accountChanges, crawlRequest } from '/local-api.js'
 import { safeHttpUrl } from './answer.js'
+import { partitionCrawlPages, unfinishedLabel } from './crawl-pages.js'
 
 const form = document.querySelector('#crawl-form')
 const submit = form.querySelector('button')
@@ -91,31 +92,55 @@ function showError(cause) {
   error.hidden = false
 }
 
+function fetchedDetails(record, open) {
+  const details = element('details')
+  details.dataset.url = record.url
+  details.open = open
+  details.append(element('summary', `已抓取 · ${record.content?.title || record.url}`), link('打开原网页', record.url))
+  const { section, publishedAt, text, tables, attachments } = record.content
+  if (section || publishedAt) details.append(element('p', [section, publishedAt?.slice(0, 10)].filter(Boolean).join(' · ')))
+  if (record.foundFrom) details.append(element('br'), link('发现此页的列表', record.foundFrom))
+  details.append(element('pre', text))
+  if (tables.length) {
+    const table = element('table')
+    table.append(element('caption', '提取的表格'))
+    for (const cells of tables) table.insertRow().append(...cells.map(cell => element('td', cell)))
+    details.append(table)
+  }
+  for (const url of attachments) details.append(link('附件 · ' + url, url), element('br'))
+  return details
+}
+
 function renderPages(records) {
-  const expanded = new Set([...pages.querySelectorAll('details[open]')].map(item => item.dataset.url))
-  const entries = records.map((record) => {
-    const details = element('details')
-    details.dataset.url = record.url
-    details.open = expanded.has(record.url)
-    const label = record.status === 'fetched' ? '已抓取' : record.status === 'skipped' ? '跳过' : '失败'
-    details.append(element('summary', `${label} · ${record.content?.title || record.url}`), link('打开原网页', record.url))
-    if (record.status === 'fetched') {
-      const { section, publishedAt, text, tables, attachments } = record.content
-      if (section || publishedAt) details.append(element('p', [section, publishedAt?.slice(0, 10)].filter(Boolean).join(' · ')))
-      if (record.foundFrom) details.append(element('br'), link('发现此页的列表', record.foundFrom))
-      details.append(element('pre', text))
-      if (tables.length) {
-        const table = element('table')
-        table.append(element('caption', '提取的表格'))
-        for (const cells of tables) table.insertRow().append(...cells.map(cell => element('td', cell)))
-        details.append(table)
-      }
-      for (const url of attachments) details.append(link('附件 · ' + url, url), element('br'))
-    } else {
-      details.append(element('p', reasons[record.reason] ?? record.reason ?? record.error ?? record.code))
+  // Expanded state survives a refresh of the same task only; switching tasks starts collapsed.
+  const sameTask = pages.dataset.task === selected
+  const expanded = sameTask
+    ? new Set([...pages.querySelectorAll('details[data-url][open]')].map(item => item.dataset.url))
+    : new Set()
+  const unfetchedOpen = sameTask && pages.querySelector('details[data-unfetched][open]') !== null
+  const { fetched, unfinished } = partitionCrawlPages(records)
+  const entries = []
+  if (!fetched.length) {
+    const empty = element('p', '本次没有成功抓取的页面')
+    empty.className = 'crawl-empty'
+    entries.push(empty)
+  }
+  for (const record of fetched) entries.push(fetchedDetails(record, expanded.has(record.url)))
+  if (unfinished.length) {
+    const block = element('details')
+    block.dataset.unfetched = ''
+    block.open = unfetchedOpen
+    block.append(element('summary', `未抓取的页面（${unfinished.length}）`))
+    for (const record of unfinished) {
+      const row = element('div')
+      row.className = 'crawl-unfetched-item'
+      row.append(element('span', `${unfinishedLabel(record)} · `), link(record.url, record.url))
+      row.append(element('p', reasons[record.reason] ?? record.reason ?? record.error ?? record.code ?? '未知原因'))
+      block.append(row)
     }
-    return details
-  })
+    entries.push(block)
+  }
+  pages.dataset.task = selected
   pages.replaceChildren(...entries)
 }
 
@@ -148,6 +173,7 @@ async function refresh() {
     if (!task) {
       status.textContent = '暂无抓取任务'
       pages.replaceChildren()
+      delete pages.dataset.task
       signature = ''
       return
     }

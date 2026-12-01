@@ -25,6 +25,12 @@ export function createWebTools(options: {
   const readPage = options.readPage ?? readPublicPage
   const readTimeout = options.readTimeoutMs ?? readTimeoutMs
   const searchCache = new Map<string, { at: number; value: string }>()
+  // Keep confirmed robots rules for this plugin instance; failures stay uncached so a later path can retry.
+  const robotsCache = new Map<string, { at: number; page: PageResponse }>()
+  const robotsCacheTtlMs = 5 * 60_000
+  // Only exact URLs already rejected by robots are short-circuited; other paths still get their own check.
+  const disallowedUrls = new Map<string, number>()
+  const robotsTimeout = Math.min(5_000, readTimeout)
   let searches = 0
   let pages = 0
   return [{
@@ -71,6 +77,10 @@ export function createWebTools(options: {
     async execute(args, context) {
       const url = publicUrl(args.url)
       context.signal.throwIfAborted()
+      const disallowedAt = disallowedUrls.get(url.href)
+      if (disallowedAt !== undefined && Date.now() - disallowedAt < robotsCacheTtlMs) {
+        throw new ToolExecutionError('site_blocked', 'robots.txt 已明确禁止该地址，本次不再重复读取')
+      }
       if (pages >= webLimits.read) throw new ToolExecutionError('read_limit', `网页读取次数已达上限 ${webLimits.read}`)
       pages++
       options.onAttempt?.('read')
@@ -139,21 +149,49 @@ export function createWebTools(options: {
     }
   }
 
+  // A same-origin robots redirect is followed once; cross-origin hops keep the rules unconfirmed.
+  async function readRobots(target: URL, signal: AbortSignal): Promise<PageResponse> {
+    const initial = new URL('/robots.txt', target)
+    let page = await readWithRetry(initial.href, signal)
+    if (page.status < 300 || page.status >= 400 || page.url === initial.href) return page
+    let next: URL
+    try { next = publicUrl(page.url) } catch {
+      throw new ToolExecutionError('site_rules_unavailable', 'robots.txt 跳转到无效地址，无法确认访问规则')
+    }
+    if (next.origin !== target.origin) {
+      throw new ToolExecutionError('site_rules_unavailable', 'robots.txt 跳转到其他站点，无法确认访问规则')
+    }
+    return await readWithRetry(next.href, signal)
+  }
+
   async function readSource(url: URL, signal: AbortSignal): Promise<string> {
-    const robotsByOrigin = new Map<string, PageResponse>()
     let target = url
     for (let hop = 0; ; hop++) {
       const prefix = hop ? `跳转目标 ${target.href} ` : ''
-      let robots = robotsByOrigin.get(target.origin)
+      const cached = robotsCache.get(target.origin)
+      let robots = cached && Date.now() - cached.at < robotsCacheTtlMs ? cached.page : undefined
       if (!robots) {
-        robots = await readWithRetry(new URL('/robots.txt', target).href, signal)
-        robotsByOrigin.set(target.origin, robots)
+        const robotsSignal = AbortSignal.any([signal, AbortSignal.timeout(robotsTimeout)])
+        try {
+          robots = await readRobots(target, robotsSignal)
+        } catch (error) {
+          if (robotsSignal.aborted && !signal.aborted) {
+            throw new ToolExecutionError('site_rules_unavailable', `${prefix}robots.txt 请求超时，无法确认访问规则，停止抓取`)
+          }
+          if (error instanceof ToolExecutionError) throw error
+          throw new ToolExecutionError('site_rules_unavailable',
+            `${prefix}robots.txt 读取失败，无法确认访问规则：${error instanceof Error ? error.message : String(error)}`)
+        }
+        const confirmed = (robots.status === 200 && /^text\/plain\b/i.test(robots.contentType))
+          || robots.status === 404 || robots.status === 410
+        if (confirmed) robotsCache.set(target.origin, { at: Date.now(), page: robots })
       }
       if (robots.status !== 404 && robots.status !== 410) {
         if (robots.status !== 200 || !/^text\/plain\b/i.test(robots.contentType)) {
-          throw new ToolExecutionError('site_rules_unavailable', `${prefix}无法确认 robots.txt 访问规则，停止抓取`)
+          throw new ToolExecutionError('site_rules_unavailable', `${prefix}无法确认 robots.txt 访问规则（HTTP ${robots.status}），停止抓取`)
         }
         if (!robotsAllows(robots.text, target)) {
+          disallowedUrls.set(target.href, Date.now())
           throw hop
             ? new ToolExecutionError('redirect_blocked', `${prefix}被 robots.txt 禁止抓取，已停止`)
             : new ToolExecutionError('site_blocked', 'robots.txt 禁止抓取该路径')
@@ -165,6 +203,11 @@ export function createWebTools(options: {
       } catch (error) {
         if (hop && error instanceof ToolExecutionError && error.code === 'address_blocked') {
           throw new ToolExecutionError('redirect_blocked', prefix + error.message)
+        }
+        if (error instanceof ToolExecutionError || signal.aborted) throw error
+        if (isConnectionError(error)) {
+          throw new ToolExecutionError('read_failed',
+            `连接失败：${error instanceof Error ? error.message : String(error)}`)
         }
         throw error
       }
@@ -183,32 +226,44 @@ export function createWebTools(options: {
 
   async function readContent(page: PageResponse, requested: { requestedUrl?: string }, signal: AbortSignal): Promise<string> {
     if (page.status < 200 || page.status >= 300) {
-      const code = page.status === 401 || page.status === 403 ? 'site_blocked' : [404, 410].includes(page.status) ? 'source_not_found' : 'read_failed'
+      const code = [404, 410].includes(page.status) ? 'source_not_found' : 'http_error'
       throw new ToolExecutionError(code, `网页请求失败：HTTP ${page.status}`)
     }
     if (page.pdf) {
       const extractedPages = await (options.readPdf ?? extractPdf)(page.pdf, signal).catch((error: unknown) => {
         signal.throwIfAborted()
-        throw new ToolExecutionError('pdf_extract_failed', error instanceof Error ? error.message : 'PDF 文本提取失败')
+        const message = error instanceof Error ? error.message : String(error)
+        if (/pdftotext|poppler|ENOENT/i.test(message) || (error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          throw new ToolExecutionError('pdf_tool_missing',
+            '缺少 pdftotext（Poppler），无法提取 PDF 文字。请安装 Poppler 或换一份文字版资料。')
+        }
+        throw new ToolExecutionError('pdf_extract_failed', message)
       })
       if (!extractedPages.length) throw new ToolExecutionError('pdf_no_text', 'PDF 无可提取文字，可能是扫描版')
       return pageJson({ url: page.url, ...requested, title: '', pages: extractedPages })
     }
     if (!/^(text\/html|application\/xhtml\+xml|text\/plain)\b/i.test(page.contentType)) {
-      throw new Error('只支持 HTML 或纯文本网页')
+      throw new ToolExecutionError('unsupported_content_type', '只支持 HTML 或纯文本网页')
     }
     const content = /^text\/plain\b/i.test(page.contentType) ? { title: '', text: page.text.trim() } : extractPage(page.text, page.url)
-    if (!content.text) throw new Error('网页没有可读取的静态正文')
+    if (!content.text) throw new ToolExecutionError('no_static_text', '网页没有可读取的静态正文')
     return pageJson({ url: page.url, ...requested, ...content })
   }
 }
 
+const networkErrorCodes = ['ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH']
+
+function isConnectionError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  if (typeof code === 'string' && networkErrorCodes.includes(code)) return true
+  return error instanceof Error && /socket disconnected|socket hang up|TLS connection|Client network socket/i.test(error.message)
+}
+
 function isTransientReadError(error: unknown): boolean {
   if (error instanceof ToolExecutionError) return error.code === 'public_dns_unavailable'
-  const code = (error as { code?: unknown } | null)?.code
-  if (typeof code === 'string'
-    && ['ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code)) {
-    return true
+  // A reset before the TLS handshake is a site-level refusal; an immediate second attempt just repeats it.
+  if (error instanceof Error && /disconnected before secure TLS connection was established/i.test(error.message)) {
+    return false
   }
-  return error instanceof Error && /socket disconnected|socket hang up|TLS connection|Client network socket/i.test(error.message)
+  return isConnectionError(error)
 }

@@ -293,7 +293,7 @@ test('本地 API 创建、搜索和读取两类资料，重启后保留来源、
     assert.equal(view.sources[0].kind, 'pdf')
     assert.deepEqual(view.messages[1].citations, [
       { url: pdfUrl, status: 'read', pages: [2] },
-      { url: missingUrl, status: 'error' },
+      { url: missingUrl, status: 'error', snippet: true },
       { url: snippetUrl, status: 'snippet' },
     ])
     assert.deepEqual(view.usage, { search: { used: 1, limit: 4 }, read: { used: 2, limit: 5, succeeded: 1 } })
@@ -431,7 +431,7 @@ test('资料部分失败时保留回答，超限拦截不增加本轮用量', { 
     assert.equal(view.tools[4].code, 'search_limit')
     assert.deepEqual(view.usage, { search: { used: 4, limit: 4 }, read: { used: 5, limit: 5, succeeded: 3 } })
     assert.equal(searches, 4)
-    assert.deepEqual(reads, targets.slice(0, 5).flatMap((url, index) => index === 2 ? [base + '/robots.txt'] : [base + '/robots.txt', url]))
+    assert.deepEqual(reads, [base + '/robots.txt', ...targets.slice(0, 5).filter((_url, index) => index !== 2)])
   } finally {
     await server.close()
   }

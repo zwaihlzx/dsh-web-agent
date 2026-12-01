@@ -31,37 +31,69 @@ export class OpenAICompatibleLlm implements Llm {
     signal: AbortSignal
     onDelta?: (text: string) => void
   }): Promise<ModelReply> {
-    const signal = AbortSignal.any([input.signal, AbortSignal.timeout(this.timeoutMs)])
+    // Each attempt gets its own request timeout; the caller's signal remains the overall cancel/deadline.
     const streaming = input.onDelta !== undefined
-    const response = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: this.model,
-        messages: input.messages.map(toWireMessage),
-        ...(input.tools.length ? {
-          tools: input.tools.map(tool => ({
-            type: 'function',
-            function: {
-              name: tool.name,
-              description: tool.description,
-              parameters: tool.parameters,
-            },
-          })),
-          tool_choice: 'auto',
-        } : {}),
-        stream: streaming,
-        max_tokens: this.maxTokens,
-      }),
-      signal,
-    })
+    let emitted = false
+    const onDelta = input.onDelta
+      ? (text: string) => { emitted = true; input.onDelta!(text) }
+      : undefined
+
+    for (let attempt = 1; ; attempt++) {
+      const attemptTimeout = AbortSignal.timeout(this.timeoutMs)
+      const signal = AbortSignal.any([input.signal, attemptTimeout])
+      try {
+        return await this.request(input.messages, input.tools, signal, streaming, onDelta)
+      } catch (error) {
+        if (input.signal.aborted) throw error
+        const retryable = attemptTimeout.aborted || isTransientLlmError(error)
+        if (attempt >= 2 || emitted || !retryable) throw error
+        await abortableDelay(1_000, input.signal)
+      }
+    }
+  }
+
+  private async request(
+    messages: Message[],
+    tools: { name: string; description: string; parameters: JsonSchema }[],
+    signal: AbortSignal,
+    streaming: boolean,
+    onDelta: ((text: string) => void) | undefined,
+  ): Promise<ModelReply> {
+    let response: Response
+    try {
+      response = await fetch(`${this.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: this.model,
+          messages: messages.map(toWireMessage),
+          ...(tools.length ? {
+            tools: tools.map(tool => ({
+              type: 'function',
+              function: {
+                name: tool.name,
+                description: tool.description,
+                parameters: tool.parameters,
+              },
+            })),
+            tool_choice: 'auto',
+          } : {}),
+          stream: streaming,
+          max_tokens: this.maxTokens,
+        }),
+        signal,
+      })
+    } catch (error) {
+      if (signal.aborted) throw error
+      throw new LlmNetworkError(error)
+    }
 
     if (!response.ok) {
       await response.body?.cancel()
-      throw new Error(`LLM 请求失败：HTTP ${response.status}`)
+      throw new LlmHttpError(response.status)
     }
 
     // Some gateways ignore stream:true and answer with a plain JSON completion; accept it.
@@ -80,21 +112,27 @@ export class OpenAICompatibleLlm implements Llm {
     let pending = ''
     try {
       while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        pending += decoder.decode(value, { stream: true })
+        let chunk: Awaited<ReturnType<typeof reader.read>>
+        try {
+          chunk = await reader.read()
+        } catch (error) {
+          if (signal.aborted) throw error
+          throw new LlmNetworkError(error)
+        }
+        if (chunk.done) break
+        pending += decoder.decode(chunk.value, { stream: true })
         const lines = pending.split('\n')
         pending = lines.pop() ?? ''
         for (const line of lines) {
           if (line.trim() === 'data: [DONE]') sawDone = true
-          const chunk = parseSseLine(line)
-          if (!chunk) continue
-          if (chunk.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason
-          const delta = chunk.choices?.[0]?.delta
+          const parsed = parseSseLine(line)
+          if (!parsed) continue
+          if (parsed.choices?.[0]?.finish_reason) finishReason = parsed.choices[0].finish_reason
+          const delta = parsed.choices?.[0]?.delta
           if (!delta) continue
           if (typeof delta.content === 'string' && delta.content) {
             deltas.push(delta.content)
-            input.onDelta?.(delta.content)
+            onDelta?.(delta.content)
           }
           if (Array.isArray(delta.tool_calls)) {
             streamedToolCalls = mergeStreamedToolCalls(streamedToolCalls, delta.tool_calls)
@@ -136,8 +174,45 @@ export class OpenAICompatibleLlm implements Llm {
   }
 }
 
-interface WireToolCall {
-  id: string
+class LlmHttpError extends Error {
+  readonly status: number
+
+  constructor(status: number) {
+    super(`LLM 请求失败：HTTP ${status}`)
+    this.status = status
+  }
+}
+
+class LlmNetworkError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+  }
+}
+
+function isTransientLlmError(error: unknown): boolean {
+  if (error instanceof LlmNetworkError) return true
+  return error instanceof LlmHttpError && (error.status === 408 || error.status === 429 || error.status >= 500)
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+interface WireToolCall {  id: string
   function: { name: string; arguments: string }
 }
 

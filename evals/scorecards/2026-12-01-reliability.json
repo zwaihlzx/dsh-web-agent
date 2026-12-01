@@ -1,0 +1,41 @@
+{
+  "run": "2026-12-01",
+  "source": "evals/results/reliability-2026-12-01-rerun.json（DSML 清洗、引用降级、robots 短路、错误分型、抓取页归档后完整重跑）",
+  "notes": "19 答对、1 部分正确（第 6 题把新浪正文未写出的“朋友圈、微博、小咖秀”传播细节归到已读来源）；0 答错、0 未完成。有效完成 20/20；中位耗时 36.1s；正文读取成功/尝试 27/38；最终展示未标注摘要 0 条，已降级 11 条。",
+  "verdicts": {
+    "1": "correct",
+    "2": "correct",
+    "3": "correct",
+    "4": "correct",
+    "5": "correct",
+    "6": "partial",
+    "7": "correct",
+    "8": "correct",
+    "9": "correct",
+    "10": "correct",
+    "11": "correct",
+    "12": "correct",
+    "13": "correct",
+    "14": "correct",
+    "15": "correct",
+    "16": "correct",
+    "17": "correct",
+    "18": "correct",
+    "19": "correct",
+    "20": "correct"
+  },
+  "evidence": {
+    "6": {
+      "readBody": "http://ent.sina.com.cn/s/m/2016-10-14/doc-ifxwvpaq1302872.shtml",
+      "supported": [
+        "自己是在女友旅游期间录制小视频，发到个人生活圈的微信群中",
+        "坦言自己并不是真的失恋"
+      ],
+      "unsupported": [
+        "微信朋友圈（正文只写微信群）",
+        "微博、小咖秀等平台传开（正文未写传播平台）"
+      ],
+      "judgement": "释义和“本人澄清非失恋”有正文支持；首发与传播路径混入正文没有的细节，且整句引用已读来源，因此记 partial。"
+    }
+  }
+}

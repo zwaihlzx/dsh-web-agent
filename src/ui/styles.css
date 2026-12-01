@@ -353,6 +353,10 @@ summary:focus-visible {
 .crawl-query { color: var(--muted); font-size: 13px; }
 .crawl-pages details { padding: 12px 0; border-bottom: 1px solid var(--line); }
 .crawl-pages summary { cursor: pointer; }
+.crawl-empty { color: var(--muted); margin: 8px 0 12px; }
+.crawl-unfetched-item { padding: 8px 0; border-bottom: 1px dashed var(--line); }
+.crawl-unfetched-item:last-child { border-bottom: 0; }
+.crawl-unfetched-item p { margin: 4px 0 0; color: var(--muted); }
 .crawl-pages pre { white-space: pre-wrap; font: inherit; }
 .crawl-pages table { width: 100%; table-layout: fixed; border-collapse: collapse; margin-bottom: 12px; }
 .crawl-pages caption { text-align: left; padding-bottom: 4px; }

@@ -3,7 +3,7 @@ import { createServer } from 'node:http'
 import test from 'node:test'
 import { Agent, OpenAICompatibleLlm, Session } from '../src/core/index.ts'
 import type { Llm, Message, ModelReply, ToolSpec } from '../src/core/index.ts'
-import { stripToolMarkup } from '../src/core/agent-loop/index.ts'
+import { stripToolMarkup, ToolMarkupFilter } from '../src/core/agent-loop/index.ts'
 import { extractLinksTool, fetchPageTool } from '../src/core/tools/index.ts'
 import { withTruncationNotice } from '../src/cli.ts'
 
@@ -171,6 +171,69 @@ test('混在回答里的工具调用标记被移除，正文保留', () => {
   assert.equal(stripToolMarkup('结论如下。\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="x">'), '结论如下。')
   assert.equal(stripToolMarkup('<tool_calls>[{"name":"x"}]</tool_calls>\n答案。'), '答案。')
   assert.equal(stripToolMarkup('正常回答。'), '正常回答。')
+})
+
+test('单竖线 DSML 标记也会被清除，前后正文保留', () => {
+  const markup = [
+    '<｜DSML｜ calls>',
+    '<｜DSML｜ invoke name="web_fetch">',
+    '<｜DSML｜ parameter name="url" string="true">https://example.org</｜DSML｜ parameter>',
+    '</｜DSML｜ invoke>',
+    '</｜DSML｜ calls>',
+  ].join('\n')
+  assert.equal(stripToolMarkup(`结论。\n${markup}`), '结论。')
+  assert.equal(stripToolMarkup(`结论。\n${markup}\n后续。`), '结论。\n\n后续。')
+})
+
+test('流式清洗按字符拆分也不会泄漏工具标记', () => {
+  const full = '第一段。\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="x">\n</｜DSML｜ calls>\n第二段。'
+  const filter = new ToolMarkupFilter()
+  let streamed = ''
+  for (const char of full) streamed += filter.push(char)
+  streamed += filter.flush()
+  assert.equal(streamed, stripToolMarkup(full))
+  assert.equal(streamed.includes('DSML'), false)
+
+  const plain = new ToolMarkupFilter()
+  assert.equal(plain.push('1 < 2，正常。'), '1 < 2，正常。')
+  assert.equal(plain.flush(), '')
+})
+
+test('最终回答只有工具标记时补一次无工具回答', async () => {
+  let calls = 0
+  const llm: Llm = {
+    async complete() {
+      calls++
+      return calls === 1
+        ? { content: '<｜DSML｜ calls>\n<｜DSML｜ invoke name="x">\n</｜DSML｜ calls>' }
+        : { content: '补出的回答' }
+    },
+  }
+  const agent = new Agent({ llm, tools: [], maxSteps: 2 })
+
+  assert.equal(await agent.run('问'), '补出的回答')
+  assert.equal(calls, 2)
+})
+
+test('流式回答停在半截标记时，补请求的正文不会被吞掉', async () => {
+  const deltas: string[] = []
+  let calls = 0
+  const llm: Llm = {
+    async complete(input) {
+      calls++
+      if (calls === 1) {
+        input.onDelta?.('<｜DSML｜ calls>')
+        return { content: '<｜DSML｜ calls>' }
+      }
+      input.onDelta?.('补出的回答。')
+      return { content: '补出的回答。' }
+    },
+  }
+  const agent = new Agent({ llm, tools: [], maxSteps: 2, onDelta: text => deltas.push(text) })
+
+  assert.equal(await agent.run('问'), '补出的回答。')
+  assert.equal(deltas.join(''), '补出的回答。')
+  assert.equal(deltas.some(text => text.includes('DSML')), false)
 })
 
 test('下一轮模型历史清洗残留工具标记，原始会话记录保留', async () => {
@@ -430,6 +493,121 @@ test('流式断流没有结束标记时报错，不把半截答案当完整回�
       signal: new AbortController().signal,
       onDelta: () => {},
     }), /流式响应中断/)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('模型请求对临时 5xx 重试一次，鉴权失败和重复失败不重试', async () => {
+  let calls = 0
+  let mode: 'recover' | 'auth' | 'down' = 'recover'
+  const server = createServer(async (request, response) => {
+    for await (const _chunk of request) { /* drain */ }
+    calls++
+    if (mode === 'auth') {
+      response.writeHead(401, { 'content-type': 'text/plain' })
+      response.end('unauthorized')
+      return
+    }
+    if (mode === 'down' || (mode === 'recover' && calls === 1)) {
+      response.writeHead(503, { 'content-type': 'text/plain' })
+      response.end('busy')
+      return
+    }
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '重试成功' } }] }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert(address && typeof address === 'object')
+  const llm = new OpenAICompatibleLlm({ apiKey: 'test-key', baseUrl: `http://127.0.0.1:${address.port}/v1` })
+  const input = { messages: [{ role: 'user' as const, content: '测试' }], tools: [], signal: new AbortController().signal }
+  try {
+    const reply = await llm.complete(input)
+    assert.equal(reply.content, '重试成功')
+    assert.equal(calls, 2)
+
+    mode = 'auth'
+    calls = 0
+    await assert.rejects(llm.complete(input), /HTTP 401/)
+    assert.equal(calls, 1)
+
+    mode = 'down'
+    calls = 0
+    await assert.rejects(llm.complete(input), /HTTP 503/)
+    assert.equal(calls, 2)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('模型请求超时后重试一次，仍受调用方取消信号约束', async () => {
+  let calls = 0
+  const server = createServer(async (request, response) => {
+    for await (const _chunk of request) { /* drain */ }
+    calls++
+    if (calls === 1) {
+      setTimeout(() => {
+        if (response.destroyed) return
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '迟到的回答' } }] }))
+      }, 250)
+      return
+    }
+    response.writeHead(200, { 'content-type': 'application/json' })
+    response.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '超时重试成功' } }] }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert(address && typeof address === 'object')
+  const llm = new OpenAICompatibleLlm({ apiKey: 'test-key', baseUrl: `http://127.0.0.1:${address.port}/v1`, timeoutMs: 120 })
+  const input = { messages: [{ role: 'user' as const, content: '测试' }], tools: [], signal: new AbortController().signal }
+  try {
+    const reply = await llm.complete(input)
+    assert.equal(reply.content, '超时重试成功')
+    assert.equal(calls, 2)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('取消或已开始输出后，中断不再重试', async () => {
+  let calls = 0
+  let mode: 'break' | 'hang' = 'break'
+  const server = createServer(async (request, response) => {
+    for await (const _chunk of request) { /* drain */ }
+    calls++
+    if (mode === 'hang') return
+    response.writeHead(200, { 'content-type': 'text/event-stream' })
+    response.write('data: {"choices":[{"delta":{"content":"半截"}}]}\n\n')
+    setTimeout(() => response.destroy(), 10)
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert(address && typeof address === 'object')
+  const llm = new OpenAICompatibleLlm({ apiKey: 'test-key', baseUrl: `http://127.0.0.1:${address.port}/v1` })
+  try {
+    const deltas: string[] = []
+    await assert.rejects(llm.complete({
+      messages: [{ role: 'user', content: '测试' }],
+      tools: [],
+      signal: new AbortController().signal,
+      onDelta: text => deltas.push(text),
+    }))
+    assert.deepEqual(deltas, ['半截'])
+    assert.equal(calls, 1)
+
+    calls = 0
+    mode = 'hang'
+    const controller = new AbortController()
+    const pending = llm.complete({
+      messages: [{ role: 'user', content: '测试' }],
+      tools: [],
+      signal: controller.signal,
+    })
+    setTimeout(() => controller.abort(new Error('cancelled by user')), 10)
+    await assert.rejects(pending, /cancelled by user/)
+    assert.equal(calls, 1)
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
   }

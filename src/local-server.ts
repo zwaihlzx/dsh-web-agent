@@ -68,11 +68,17 @@ type SessionView = Awaited<ReturnType<typeof sessionView>>
 
 // Markdown export reuses the browser citation rules: verified reads become links, anything else
 // stays plain text with its verification note, so the export and the page never disagree.
+const markdownCitation = new RegExp([
+  '`([^`\\n]+)`',
+  '(\\[)?\\[([^\\]\\n]+)\\]\\((https?://[^\\s)]+)\\)(\\])?',
+].join('|'), 'g')
+
 function citationMarkdown(text: string, citations: readonly AnswerCitation[]): string {
-  return text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (whole, label: string, url: string) => {
+  return text.replace(markdownCitation, (whole, code, open, label: string, url: string, close) => {
+    if (code) return whole
     const citation = resolveCitation(url, label, citations)
     if (!citation.href) return `${citation.label}（${citation.note ?? '未核实'}）`
-    return `[${citation.label}](${citation.href})`
+    return `${open ?? ''}[${citation.label}](${citation.href})${close ?? ''}`
   })
 }
 

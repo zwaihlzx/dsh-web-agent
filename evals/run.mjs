@@ -3,12 +3,14 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { completionStatus } from './status.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolve(here, '..')
 const src = pathToFileURL(join(repo, 'src')).href
 const { Agent, OpenAICompatibleLlm } = await import(`${src}/core/index.ts`)
 const { TerminalSession } = await import(`${src}/cli.ts`)
+const { auditAnswerCitations, citationSnapshot, enforceCitationLabels, formatCitationAudit } = await import(`${src}/local-session-view.ts`)
 const { webPlugin } = await import(`${src}/web/plugin.ts`)
 const { crawlPlugin } = await import(`${src}/web/crawl/plugin.ts`)
 
@@ -109,15 +111,37 @@ function parseJson(output) {
   try { return JSON.parse(output) } catch { return null }
 }
 
+function fetchReason(item) {
+  if (item.ok !== false) return null
+  switch (item.code) {
+    case 'site_blocked': return 'rules_disallowed'
+    case 'redirect_blocked': return 'redirect_blocked'
+    case 'site_rules_unavailable': return 'rules_unconfirmable'
+    case 'source_not_found': return 'not_found'
+    case 'http_error': return 'http_error'
+    case 'read_timeout': return 'timeout'
+    case 'read_limit': return 'read_limit'
+    case 'read_failed': return 'network'
+    case 'no_static_text': return 'no_static_text'
+    case 'unsupported_content_type': return 'unsupported_content_type'
+    case 'pdf_no_text': return 'pdf_no_text'
+    case 'pdf_extract_failed': return 'pdf_extract_failed'
+    case 'pdf_tool_missing': return 'pdf_tool_missing'
+    default: return 'other'
+  }
+}
+
 const results = []
 for (const [index, { id, question }] of selected.entries()) {
   const searches = []
   const fetches = []
   let steps = 0
+  let truncated = false
   const started = Date.now()
   const session = new TerminalSession(event => {
     const { payload } = event
     if (payload.type === 'step/start') steps = payload.step
+    if (payload.type === 'turn/end') truncated = payload.truncated === true
     if (payload.type === 'tool/start') {
       const { call } = payload
       if (call.name === 'web_search') searches.push({ query: call.arguments?.query, candidates: null, error: null })
@@ -141,9 +165,9 @@ for (const [index, { id, question }] of selected.entries()) {
       }
     }
     if (payload.type === 'tool/error') {
-      const { call, error } = payload
-      if (call.name === 'web_search') { const last = searches.at(-1); if (last) last.error = error }
-      if (call.name === 'web_fetch') { const last = fetches.at(-1); if (last) { last.ok = false; last.error = error } }
+      const { call, error, code } = payload
+      if (call.name === 'web_search') { const last = searches.at(-1); if (last) { last.error = error; last.code = code ?? null } }
+      if (call.name === 'web_fetch') { const last = fetches.at(-1); if (last) { last.ok = false; last.error = error; last.code = code ?? null } }
     }
   })
   const agent = new Agent({
@@ -173,18 +197,42 @@ for (const [index, { id, question }] of selected.entries()) {
     clearTimeout(timer)
     agent.dispose()
   }
-  const entry = { id, question, startedAt: new Date(started).toISOString(), ms: Date.now() - started, steps, searches, fetches, answer, error }
+  const citations = citationSnapshot(session.snapshot())
+  const citationAudit = auditAnswerCitations(answer, citations)
+  const citationDowngrades = citationAudit.filter(item => item.status !== 'read' && item.status !== 'snippet')
+  answer = enforceCitationLabels(answer, citations)
+  const citationAuditFinal = auditAnswerCitations(answer, citations)
+  for (const item of fetches) item.reason = fetchReason(item)
+  const completion = completionStatus({ answer, error, truncated })
+  const entry = {
+    id, question, startedAt: new Date(started).toISOString(), ms: Date.now() - started, steps,
+    searches, fetches, answer, error, citationAudit, citationAuditFinal, citationDowngrades, ...completion,
+  }
   results.push(entry)
   writeFileSync(options.out, JSON.stringify(results, null, 2) + '\n')
   console.error(`\n[${index + 1}/${selected.length}] 第 ${id} 题`)
   console.error(`  搜索 ${searches.length} 次，读取 ${fetches.length} 次，步骤 ${steps}，用时 ${(entry.ms / 1000).toFixed(1)}s`)
+  console.error(`  状态：${entry.valid ? '有效完成' : entry.reported ? `无效（${entry.invalidReason}）` : `未完成（${entry.invalidReason}）`}`)
   console.error(`  搜索查询：${searches.map(item => item.query).join(' | ') || '无'}`)
-  console.error(`  读取：${fetches.map(item => `${item.url} => ${item.ok ? `OK ${item.chars}ch` : item.ok === false ? `FAIL ${item.error}` : '未结束'}`).join(' ; ') || '无'}`)
+  const failures = fetches.filter(item => item.reason).map(item => item.reason)
+  console.error(`  读取：${fetches.map(item => `${item.url} => ${item.ok ? `OK ${item.chars}ch` : item.ok === false ? `FAIL ${item.reason} ${item.error}` : '未结束'}`).join(' ; ') || '无'}`)
+  if (failures.length) console.error(`  失败分类：${failures.join(', ')}`)
   console.error(`  回答（${answer.length} 字）：\n${answer.slice(0, 1200)}`)
   if (error) console.error(`  错误：${error}`)
+  const audit = formatCitationAudit(citationAudit)
+  if (audit) console.error(`  ${audit.replace(/\n/g, '\n  ')}`)
 }
 
-const failed = results.filter(item => item.error || !item.answer).length
-console.log(`\n完成 ${results.length} 题，${results.length - failed} 题正常返回，${failed} 题失败或为空。`)
+const returned = results.filter(item => item.reported).length
+const valid = results.filter(item => item.valid).length
+const invalid = results.filter(item => item.reported && !item.valid).length
+const failed = results.length - returned
+console.log(`\n完成 ${results.length} 题：有效完成 ${valid}，程序返回 ${returned}，失败或空回答 ${failed}，返回但无效 ${invalid}。`)
+const invalidReasons = {}
+for (const item of results) {
+  if (item.reported && !item.valid) invalidReasons[item.invalidReason] = (invalidReasons[item.invalidReason] ?? 0) + 1
+}
+const reasonText = Object.entries(invalidReasons).map(([reason, count]) => `${reason} ${count}`).join('，')
+if (reasonText) console.log(`无效原因：${reasonText}`)
 console.log(`结果：${options.out}`)
 console.log(`汇总：npm run eval:summarize -- "${options.out}"`)

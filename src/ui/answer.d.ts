@@ -3,6 +3,7 @@ export interface AnswerCitation {
   aliases?: string[]
   pages?: number[]
   status: 'error' | 'read' | 'snippet'
+  snippet?: boolean
   earlier?: boolean
 }
 

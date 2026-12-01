@@ -25,6 +25,14 @@ export async function runAgentTurn(
   session.append({ type: 'turn/start', turnId, input })
   session.append({ type: 'message', message: { role: 'user', content: input } })
 
+  const filter = onDelta ? new ToolMarkupFilter() : undefined
+  const emit = filter && onDelta
+    ? (text: string) => {
+      const safe = filter.push(text)
+      if (safe) onDelta(safe)
+    }
+    : onDelta
+
   let pendingCalls: ToolCall[] = []
   try {
     for (let step = 1; step <= maxSteps; step++) {
@@ -36,7 +44,7 @@ export async function runAgentTurn(
         messages: modelHistory(session, systemPrompt, lastStep),
         tools: lastStep ? [] : [...tools.values()],
         signal,
-        onDelta,
+        onDelta: emit,
       })
       signal.throwIfAborted()
       const toolCalls = lastStep ? undefined : reply.toolCalls
@@ -50,10 +58,29 @@ export async function runAgentTurn(
 
       if (!toolCalls?.length) {
         const raw = reply.content ?? ''
-        const answer = stripToolMarkup(raw) || (raw.trim() ? '(模型只返回了工具调用，未给出最终回答)' : '(模型未返回文本)')
+        let answer = stripToolMarkup(raw)
+        // One extra no-tool call can recover a gateway that answered with markup instead of text.
+        // It only runs when the step budget still has room; the last step falls back to a placeholder.
+        if (!answer && !signal.aborted && step < maxSteps && reply.finishReason !== 'length') {
+          // The first attempt may have left the filter mid-markup; start the retry stream clean.
+          filter?.reset()
+          const retry = await llm.complete({
+            messages: [
+              ...modelHistory(session, systemPrompt, true),
+              { role: 'user', content: '请只输出最终回答，不要输出任何工具调用、工具名或调用标记。' },
+            ],
+            tools: [],
+            signal,
+            onDelta: emit,
+          })
+          answer = stripToolMarkup(retry.content ?? '')
+        }
+        const flushed = filter?.flush()
+        if (flushed) onDelta?.(flushed)
+        const finalAnswer = answer || (raw.trim() ? '(模型只返回了工具调用，未给出最终回答)' : '(模型未返回文本)')
         session.append({ type: 'step/end', turnId, step })
-        session.append({ type: 'turn/end', turnId, output: answer, ...(reply.finishReason === 'length' ? { truncated: true as const } : {}) })
-        return answer
+        session.append({ type: 'turn/end', turnId, output: finalAnswer, ...(reply.finishReason === 'length' ? { truncated: true as const } : {}) })
+        return finalAnswer
       }
 
       pendingCalls = [...toolCalls]
@@ -105,16 +132,92 @@ function modelHistory(session: Session, systemPrompt: string, finalStep: boolean
 }
 
 // Some gateways emit tool-call markup as plain text when no tools are offered.
+// DSML appears with one or two full-width/half-width bars depending on the gateway.
 export function stripToolMarkup(text: string): string {
   const withoutBlocks = text
+    .replace(/<[｜|]+DSML[｜|]+\s*calls>[\s\S]*?<\/[｜|]+DSML[｜|]+\s*calls>/gi, '')
+    .replace(/<[｜|]+DSML[｜|]+\s*invoke\b[\s\S]*?<\/[｜|]+DSML[｜|]+\s*invoke>/gi, '')
+    .replace(/<[｜|]+DSML[｜|]+[\s\S]*$/i, '')
     .replace(/<tool_calls?>[\s\S]*?<\/tool_calls?>/gi, '')
     .replace(/<\|tool_call\|>[\s\S]*?<\|\/tool_call\|>/g, '')
     .replace(/<tool_calls?>[\s\S]*$/i, '')
   return withoutBlocks
     .split('\n')
-    .filter(line => !/[｜|]{2}DSML[｜|]{2}/.test(line))
+    .filter(line => !/[｜|]+DSML[｜|]+/.test(line))
     .join('\n')
     .trim()
+}
+
+const markupStart = /<tool_calls?[^>]*>|<\|tool_call\|>|<[｜|]+DSML[｜|]+/i
+const toolEnd = /<\/tool_calls?>|<\/\|tool_call\|>/i
+const dsmlEnd = /<\/[｜|]+DSML[｜|]+\s*calls>/i
+const toolStartPrefixes = ['<tool_calls', '<tool_call', '<|tool_call|>']
+
+function pendingMarkupStart(text: string): number {
+  const index = text.lastIndexOf('<')
+  if (index < 0) return text.length
+  const tail = text.slice(index)
+  if (toolStartPrefixes.some(prefix => prefix.startsWith(tail.toLowerCase()))) return index
+  if (/^<tool_calls?\b[^>]*$/i.test(tail)) return index
+  if (/^<[｜|]*d?s?m?l?[｜|]*$/i.test(tail)) return index
+  return text.length
+}
+
+/** Hold back partial tool markup so streamed text never shows it to the user. */
+export class ToolMarkupFilter {
+  private text = ''
+  private dropBuffer = ''
+  private mode: 'tool' | 'dsml' | undefined
+
+  push(chunk: string): string {
+    this.text += chunk
+    let output = ''
+    for (;;) {
+      if (this.mode) {
+        this.dropBuffer += this.text
+        this.text = ''
+        const match = (this.mode === 'dsml' ? dsmlEnd : toolEnd).exec(this.dropBuffer)
+        if (!match) {
+          this.dropBuffer = this.dropBuffer.slice(-64)
+          return output
+        }
+        this.text = this.dropBuffer.slice(match.index + match[0].length)
+        this.dropBuffer = ''
+        this.mode = undefined
+        continue
+      }
+      const match = markupStart.exec(this.text)
+      if (match) {
+        output += this.text.slice(0, match.index)
+        this.text = this.text.slice(match.index + match[0].length)
+        this.mode = /DSML/i.test(match[0]) ? 'dsml' : 'tool'
+        continue
+      }
+      const hold = pendingMarkupStart(this.text)
+      output += this.text.slice(0, hold)
+      this.text = this.text.slice(hold)
+      return output
+    }
+  }
+
+  flush(): string {
+    if (this.mode) {
+      this.text = ''
+      this.dropBuffer = ''
+      return ''
+    }
+    const hold = pendingMarkupStart(this.text)
+    const output = this.text.slice(0, hold)
+    this.text = ''
+    return output
+  }
+
+  /** Discard held text and drop state, e.g. when a retry starts a fresh stream. */
+  reset(): void {
+    this.text = ''
+    this.dropBuffer = ''
+    this.mode = undefined
+  }
 }
 
 async function executeTool(

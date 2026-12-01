@@ -10,6 +10,7 @@ import { appendSessionEvent, createSessionRecord, loadSessionRecord, lockSession
 import type { SessionRecord } from './core/session/store.ts'
 import { collectToolTraces, type ToolTrace } from './core/session/trace.ts'
 import { loadCliConfig, terminalText, TerminalSession, withTruncationNotice } from './cli.ts'
+import { auditAnswerCitations, citationSnapshot, enforceCitationLabels, formatCitationAudit } from './local-session-view.ts'
 import { browseToolTrace } from './trace-browser.ts'
 import { crawlPlugin } from './web/crawl/plugin.ts'
 import { crawlsDirectory } from './web/crawl/store.ts'
@@ -142,7 +143,12 @@ export async function chat(
           maxSteps: 8,
           maxToolOutput: 20_000,
         })
-        output.write(`助手：${terminalText(withTruncationNotice(await agent.run(question, controller.signal), session))}\n`)
+        const raw = await agent.run(question, controller.signal)
+        const citations = citationSnapshot(session.snapshot())
+        const audit = formatCitationAudit(auditAnswerCitations(raw, citations))
+        const answer = withTruncationNotice(enforceCitationLabels(raw, citations), session)
+        output.write(`助手：${terminalText(answer)}\n`)
+        if (audit) output.write(terminalText(`${audit}\n`))
       } catch (error) {
         const reason = controller.signal.aborted ? controller.signal.reason : error
         output.write(terminalText(`错误：${reason instanceof Error ? reason.message : String(reason)}\n`))

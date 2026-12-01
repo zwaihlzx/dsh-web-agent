@@ -58,7 +58,11 @@ function inline(parent, text, citations) {
       const end = bare?.match(/[).,;!?]+$/)?.[0] ?? ''
       const value = link ?? bracketed ?? bare.slice(0, bare.length - end.length)
       const citation = resolveCitation(value, label, citations)
-      const item = node(citation.href ? 'a' : 'span', citation.note ? `${citation.label}（${citation.note}）` : citation.label)
+      const note = citation.note === '仅摘要' ? '仅据搜索摘要' : citation.note
+      // Enforced answers already carry the marker right after the link; don't print it twice.
+      const marked = note === '仅据搜索摘要' &&
+        /^[ \t]*[（(]\s*仅据搜索摘要\s*[）)]/.test(text.slice(match.index + token.length))
+      const item = node(citation.href ? 'a' : 'span', note && !marked ? `${citation.label}（${note}）` : citation.label)
       item.className = citation.href ? 'answer-citation' : 'answer-unverified'
       item.title = value
       if (citation.href) {

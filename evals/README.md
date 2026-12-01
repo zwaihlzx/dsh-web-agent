@@ -33,7 +33,7 @@ npm run eval:summarize
 npm run eval:summarize -- evals/results/run.json
 ```
 
-汇总输出：正常返回数、失败/空回答、无成功正文读取、无引用链接、搜索与读取次数、中位耗时，以及逐题简表。
+汇总输出：正常返回数、失败/空回答、无成功正文读取、无引用链接、搜索与读取次数、读取失败分类、引用核对结果、中位耗时，以及逐题简表。引用核对会复用工具记录：只有正文读取成功或明确标注「仅据搜索摘要」的引用才算通过，其余按未核实列出。
 
 ## 判定
 
@@ -64,4 +64,4 @@ npm run eval:summarize -- evals/results/<run>.json --scorecard evals/scorecards/
 
 ## 结果文件
 
-`evals/results/` 已被 git 忽略。结果可能较大，且包含模型完整回答；不要提交到仓库，也不要放进公开截图。需要长期保留的判定文件放在 `evals/scorecards/`，其中不含密钥。
+`evals/results/` 已被 git 忽略。结果可能较大，且包含模型完整回答；不要提交到仓库，也不要放进公开截图。每条结果包含 `searches`、`fetches`（失败项带错误码 `code` 和分类 `reason`）、`citationAudit`（逐条引用状态）与完整回答。需要长期保留的判定文件放在 `evals/scorecards/`，其中不含密钥。
