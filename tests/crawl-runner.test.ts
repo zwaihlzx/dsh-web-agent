@@ -6,7 +6,7 @@ import test, { type TestContext } from 'node:test'
 import { crawlReportMarkdown, crawlView } from '../src/local-crawl-view.ts'
 import { CrawlRunner } from '../src/web/crawl/runner.ts'
 import { CrawlLog, createCrawlTask, loadCrawlTask } from '../src/web/crawl/store.ts'
-import type { CrawlEvent } from '../src/web/crawl/types.ts'
+import { maxCrawlPages, type CrawlEvent } from '../src/web/crawl/types.ts'
 
 const scope = { entry: 'https://example.com/news/', includePrefixes: ['/news/'], excludePrefixes: [] }
 const budget = { maxPages: 10, maxDurationMs: 60_000, requestDelayMs: 1 }
@@ -76,6 +76,14 @@ test('预算触顶：maxPages=2 时只抓两条，task/end 记录 max_pages', as
   assert.equal(runner.progress.fetched, 2)
 })
 
+test('抓取预算拒绝超过页数硬上限', (t) => {
+  const directory = temporaryDirectory(t)
+  assert.throws(
+    () => CrawlRunner.start({ directory, scope, budget: { ...budget, maxPages: maxCrawlPages + 1 }, readPage: fixtureReadPage }),
+    /抓取预算无效/,
+  )
+})
+
 test('abort 后恢复：已抓的不重抓，未发现的继续，事件无重复', async (t) => {
   const directory = temporaryDirectory(t)
   const controller = new AbortController()
@@ -130,6 +138,29 @@ test('robots 禁止：页面记 skipped(robots_disallow),不读正文', async (t
     .map(event => event.payload as Extract<CrawlEvent['payload'], { type: 'page/result' }>)
     .find(payload => payload.type === 'page/result' && payload.record.status === 'skipped')
   assert.equal(skippedResult?.record.reason, 'robots_disallow')
+  assert.equal(runner.progress.fetched, 0)
+})
+
+test('非 HTML 页面按 unsupported_type 跳过，不伪装成超出范围', async (t) => {
+  const directory = temporaryDirectory(t)
+  const readPage = (async (url: string) => {
+    if (url === 'https://example.com/robots.txt') return { url, status: 404, contentType: 'text/plain', text: '' }
+    if (url === 'https://example.com/news/') {
+      return { url, status: 200, contentType: 'text/html', text: '<html><body><a href="/news/data.json">数据</a></body></html>' }
+    }
+    if (url === 'https://example.com/news/data.json') {
+      return { url, status: 200, contentType: 'application/json', text: '{"ok":true}' }
+    }
+    return { url, status: 404, contentType: 'text/html', text: '' }
+  }) as typeof fixtureReadPage
+  const runner = CrawlRunner.start({ directory, scope, budget, readPage })
+  await runner.run(new AbortController().signal)
+  const task = loadCrawlTask(directory, runner.id)
+  const skipped = task.events
+    .map(event => event.payload as Extract<CrawlEvent['payload'], { type: 'page/result' }>)
+    .find(payload => payload.type === 'page/result'
+      && payload.record.status === 'skipped' && payload.record.url.endsWith('/data.json'))
+  assert.equal(skipped?.record.status === 'skipped' ? skipped.record.reason : undefined, 'unsupported_type')
   assert.equal(runner.progress.fetched, 0)
 })
 

@@ -1,11 +1,11 @@
 import { randomBytes } from 'node:crypto'
 import { readFile, realpath, writeFile } from 'node:fs/promises'
-import { existsSync, mkdirSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmdirSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Agent, type Llm } from './core/index.ts'
-import { appendSessionEvent, createSessionRecord, deleteSessionRecord, loadSessionRecord, lockSessionRecord } from './core/session/store.ts'
+import { appendSessionEvent, createSessionRecord, deleteSessionRecord, loadSessionRecord, loadSessionRecordAsync, lockSessionRecord } from './core/session/store.ts'
 import { loadCliConfig, TerminalSession } from './cli.ts'
 import { accountVersion, authenticateAccount, browserSessions, registerAccount, RegistrationError } from './local-accounts.ts'
 import { crawlReportMarkdown, crawlSummary, crawlView } from './local-crawl-view.ts'
@@ -115,6 +115,32 @@ export function createLocalServer(config: {
   // shortcut: login tokens are held in one process. Use shared storage when running multiple instances.
   const logins = new Map<string, { username: string; version: string; expiresAt: number }>()
   let pendingAuth = 0
+  // Failed logins are tracked per normalized username so one account cannot be hammered.
+  const authFailures = new Map<string, { count: number; resetAt: number }>()
+  const authFailureLimit = 5
+  const authFailureWindowMs = 15 * 60_000
+  const authLookupKey = (username: unknown) => typeof username === 'string' ? username.trim().toLowerCase() : ''
+  const purgeAuthFailures = (now: number) => {
+    for (const [key, entry] of authFailures) {
+      if (entry.resetAt <= now) authFailures.delete(key)
+    }
+    // Usernames are unbounded input; cap the map so probing cannot grow it forever.
+    while (authFailures.size > 1_000) {
+      const oldest = authFailures.keys().next().value
+      if (oldest === undefined) break
+      authFailures.delete(oldest)
+    }
+  }
+  const authRetryAt = (key: string, now: number) => {
+    purgeAuthFailures(now)
+    const entry = authFailures.get(key)
+    return entry && entry.count >= authFailureLimit ? entry.resetAt : 0
+  }
+  const recordAuthFailure = (key: string, now: number) => {
+    const entry = authFailures.get(key)
+    if (!entry || entry.resetAt <= now) authFailures.set(key, { count: 1, resetAt: now + authFailureWindowMs })
+    else entry.count++
+  }
   const cookie = (token: string, age: number) =>
     `${loginCookie}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${age}${publicOrigin ? '; Secure' : ''}`
   let running: { directory: string; id: string; token: string; controller: AbortController; stopRequested: boolean } | undefined
@@ -139,6 +165,14 @@ export function createLocalServer(config: {
   const readRecord = (directory: string, id: string, repair: boolean) => {
     try {
       return loadSessionRecord(directory, id, { allowEmpty: true, repair })
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('会话记录不存在')) throw new HttpError(404, '会话不存在')
+      throw new HttpError(409, '无法读取会话记录，原文件未覆盖')
+    }
+  }
+  const readRecordAsync = async (directory: string, id: string) => {
+    try {
+      return await loadSessionRecordAsync(directory, id, { allowEmpty: true })
     } catch (error) {
       if (error instanceof Error && error.message.startsWith('会话记录不存在')) throw new HttpError(404, '会话不存在')
       throw new HttpError(409, '无法读取会话记录，原文件未覆盖')
@@ -219,8 +253,11 @@ export function createLocalServer(config: {
         response.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Accel-Buffering': 'no' })
         response.flushHeaders()
       }
+      // Text deltas arrive per token; re-reading the credential file for each one would block
+      // the event loop. The 1s interval below refreshes this flag instead.
+      let signedIn = true
       const sendEvent = (event: Record<string, unknown>) => {
-        if (stream && !response.destroyed && !response.writableEnded && (event.type === 'error' || currentLogin(token))) {
+        if (stream && !response.destroyed && !response.writableEnded && (event.type === 'error' || signedIn)) {
           response.write(JSON.stringify(event) + '\n')
         }
       }
@@ -262,7 +299,7 @@ export function createLocalServer(config: {
       const disconnect = () => controller.abort(new Error('浏览器已断开'))
       response.once('close', disconnect)
       running = active
-      const checkLogin = setInterval(() => currentLogin(token), 1000).unref()
+      const checkLogin = setInterval(() => { signedIn = Boolean(currentLogin(token)) }, 1000).unref()
       let outcome: Record<string, unknown>
       let status = 200
       try {
@@ -333,6 +370,14 @@ export function createLocalServer(config: {
         if (registering && username) throw new HttpError(409, '请先退出当前账号')
         const body = await jsonBody(request)
         if (pendingAuth >= 4) throw new HttpError(429, '账号请求较多，请稍后再试')
+        const authKey = registering ? '' : authLookupKey(body?.username)
+        if (!registering) {
+          const retryAt = authRetryAt(authKey, Date.now())
+          if (retryAt) {
+            const minutes = Math.max(1, Math.ceil((retryAt - Date.now()) / 60_000))
+            throw new HttpError(429, `尝试次数过多，请 ${minutes} 分钟后再试`)
+          }
+        }
         let signedIn
         pendingAuth++
         try {
@@ -343,7 +388,11 @@ export function createLocalServer(config: {
         } finally {
           pendingAuth--
         }
-        if (!signedIn) throw new HttpError(401, '账号或密码不正确')
+        if (!signedIn) {
+          if (!registering) recordAuthFailure(authKey, Date.now())
+          throw new HttpError(401, '账号或密码不正确')
+        }
+        if (!registering) authFailures.delete(authKey)
         if (response.destroyed) return
         const now = Date.now()
         for (const [key, entry] of logins) {
@@ -485,7 +534,9 @@ export function createLocalServer(config: {
           const sessions = readdirSync(directory, { withFileTypes: true }).filter(entry => entry.isDirectory())
           const summaries: (Awaited<ReturnType<typeof sessionSummary>>)[] = []
           for (const entry of sessions) {
-            try { summaries.push(await sessionSummary(readRecord(directory, entry.name, false))) } catch { /* Skip unreadable records. */ }
+            try {
+              summaries.push(await sessionSummary(await readRecordAsync(directory, entry.name)))
+            } catch { /* Skip unreadable records. */ }
           }
           json(response, 200, summaries.sort((left, right) => (right.updatedAt ?? '').localeCompare(left.updatedAt ?? '')))
           return
@@ -531,7 +582,7 @@ export function createLocalServer(config: {
             return
           }
           // 404 must win over lock status; only then take the same lock a running turn or the CLI holds.
-          readRecord(directory, id, false)
+          const record = readRecord(directory, id, false)
           let unlockDelete: () => void
           try {
             unlockDelete = lockSessionRecord(directory, id)
@@ -546,6 +597,9 @@ export function createLocalServer(config: {
             throw new HttpError(409, '无法删除这条会话记录')
           } finally {
             unlockDelete()
+            // The lock file lives inside the session folder, so deleteSessionRecord cannot
+            // remove the folder while the lock is held. Retry once the lock is gone.
+            try { rmdirSync(dirname(record.path)) } catch {}
           }
           json(response, 200, { deleted: true })
           return

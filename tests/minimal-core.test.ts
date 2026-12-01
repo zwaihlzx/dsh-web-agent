@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import test from 'node:test'
 import { Agent, OpenAICompatibleLlm, Session } from '../src/core/index.ts'
 import type { Llm, Message, ModelReply, ToolSpec } from '../src/core/index.ts'
+import { stripToolMarkup } from '../src/core/agent-loop/index.ts'
 import { extractLinksTool, fetchPageTool } from '../src/core/tools/index.ts'
 import { withTruncationNotice } from '../src/cli.ts'
 
@@ -141,6 +142,63 @@ test('最后一步移除工具，只生成最终回答', async () => {
 
   assert.equal(await agent.run('先调用工具再收尾'), '最终回答')
   assert.deepEqual(toolCounts, [1, 0])
+})
+
+test('最后一步告知模型工具已用尽，并清洗残留的工具调用标记', async () => {
+  const systemPrompts: string[] = []
+  let calls = 0
+  const echo = {
+    name: 'echo', description: '回显', parameters: { type: 'object' as const, properties: {} },
+    async execute() { return 'ok' },
+  }
+  const llm: Llm = {
+    async complete(input) {
+      calls++
+      systemPrompts.push(input.messages[0].content)
+      return calls === 1
+        ? { toolCalls: [{ id: 'echo-1', name: 'echo', arguments: {} }] }
+        : { content: '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="web_search">\n<｜｜DSML｜｜ parameter name="query" string="true">x</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>' }
+    },
+  }
+  const agent = new Agent({ llm, tools: [echo], maxSteps: 2, systemPrompt: '系统提示' })
+
+  assert.equal(await agent.run('问'), '(模型只返回了工具调用，未给出最终回答)')
+  assert.equal(systemPrompts[0], '系统提示')
+  assert.match(systemPrompts[1], /^系统提示\n\n本轮工具调用额度已用尽/)
+})
+
+test('混在回答里的工具调用标记被移除，正文保留', () => {
+  assert.equal(stripToolMarkup('结论如下。\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="x">'), '结论如下。')
+  assert.equal(stripToolMarkup('<tool_calls>[{"name":"x"}]</tool_calls>\n答案。'), '答案。')
+  assert.equal(stripToolMarkup('正常回答。'), '正常回答。')
+})
+
+test('下一轮模型历史清洗残留工具标记，原始会话记录保留', async () => {
+  const seen: Message[][] = []
+  let calls = 0
+  const llm: Llm = {
+    async complete(input) {
+      seen.push(input.messages)
+      calls++
+      return {
+        content: calls === 1
+          ? '第一轮结论。\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="web_search">\n<｜｜DSML｜｜ parameter name="query" string="true">x</｜｜DSML｜｜ parameter>'
+          : '第二轮回答。',
+      }
+    },
+  }
+  const agent = new Agent({ llm, tools: [] })
+
+  assert.equal(await agent.run('第一问'), '第一轮结论。')
+  assert.equal(await agent.run('第二问'), '第二轮回答。')
+  const assistant = seen[1].find(message => message.role === 'assistant')
+  assert.equal(assistant?.content, '第一轮结论。')
+  assert.equal(seen[1].some(message => /DSML/.test(message.content)), false)
+  const stored = agent.session.snapshot()
+    .filter(event => event.payload.type === 'message')
+    .map(event => event.payload.message)
+    .find(message => message.role === 'assistant')
+  assert.match(stored?.content ?? '', /DSML/)
 })
 
 test('工具输出超过上限时被截断', async () => {

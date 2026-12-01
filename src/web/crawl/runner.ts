@@ -6,7 +6,7 @@ import { createCrawlBrowser } from './browser.ts'
 import { CrawlLog, createCrawlTask, loadCrawlTask, lockCrawlTask } from './store.ts'
 import { canonicalOf, extractPaginationLinks, extractScopedLinks, inScope, normalizeLink } from './discover.ts'
 import { extractPageContent, looksLikeDetail } from './extract.ts'
-import { crawlDefaults } from './types.ts'
+import { crawlDefaults, maxCrawlPages } from './types.ts'
 import type {
   CrawlBudget, CrawlScopeSpec, CrawlTask, FailedPage, FetchedPage, PageRecord, SkippedPage,
 } from './types.ts'
@@ -64,7 +64,7 @@ export class CrawlRunner {
   /** 创建新任务。 */
   static start(options: CrawlRunnerOptions): CrawlRunner {
     const budget: CrawlBudget = { ...crawlDefaults, ...options.budget }
-    if (!Number.isSafeInteger(budget.maxPages) || budget.maxPages < 1 ||
+    if (!Number.isSafeInteger(budget.maxPages) || budget.maxPages < 1 || budget.maxPages > maxCrawlPages ||
       !Number.isSafeInteger(budget.maxDurationMs) || budget.maxDurationMs < 1 || budget.maxDurationMs > 86_400_000 ||
       !Number.isSafeInteger(budget.requestDelayMs) || budget.requestDelayMs < 0) throw new Error('抓取预算无效')
     publicUrl(options.scope.entry, options.scope.browser ? false : options.allowFakeIp)
@@ -255,7 +255,7 @@ export class CrawlRunner {
       return
     }
     if (!/^(text\/html|application\/xhtml\+xml|text\/plain)\b/i.test(page.contentType)) {
-      this.settle(item, this.skip(item, 'out_of_scope'))
+      this.settle(item, this.skip(item, 'unsupported_type'))
       return
     }
 

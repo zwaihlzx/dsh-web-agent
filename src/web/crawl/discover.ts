@@ -39,6 +39,32 @@ export function normalizeLink(value: string, base: URL): string | null {
 }
 
 /**
+ * 把路径还原成用于范围比较的形式。
+ * 编码斜杠/反斜杠或 NUL 在服务端解码后可能跨越目录边界（如 `..%2fadmin`），直接拒绝；
+ * 其余编码字符解码后再折叠点段，避免用编码写法绕过 include/exclude。
+ */
+function comparablePath(pathname: string): string | null {
+  if (/%(?:2f|5c|00)/i.test(pathname)) return null
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(pathname)
+  } catch {
+    return null
+  }
+  if (decoded.includes('\\') || decoded.includes('\0')) return null
+  const segments: string[] = []
+  for (const segment of decoded.split('/')) {
+    if (segment === '.') continue
+    if (segment === '..') {
+      if (segments.length > 1) segments.pop()
+      continue
+    }
+    segments.push(segment)
+  }
+  return segments.join('/') || '/'
+}
+
+/**
  * 判定 URL 是否在抓取范围内：
  * - 同一 host（子域不自动包含，验收清单更可控）
  * - 命中任一 include 前缀，且不命中 exclude
@@ -54,9 +80,11 @@ export function inScope(url: string, scope: CrawlScopeSpec): boolean {
   }
   const entry = new URL(scope.entry)
   if (parsed.hostname !== entry.hostname) return false
-  if (scope.excludePrefixes.some(prefix => parsed.pathname.startsWith(prefix))) return false
+  const path = comparablePath(parsed.pathname)
+  if (!path) return false
+  if (scope.excludePrefixes.some(prefix => path.startsWith(prefix))) return false
   if (!scope.includePrefixes.length) return true
-  return scope.includePrefixes.some(prefix => parsed.pathname.startsWith(prefix))
+  return scope.includePrefixes.some(prefix => path.startsWith(prefix))
 }
 
 /**

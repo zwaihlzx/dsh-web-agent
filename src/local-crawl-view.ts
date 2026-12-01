@@ -6,6 +6,7 @@ const skipReasons: Record<string, string> = {
   navigation_page: '导航或列表页',
   duplicate: '链接重复或已跳转',
   out_of_scope: '超出抓取范围',
+  unsupported_type: '不是 HTML 或纯文本',
   robots_disallow: '网站抓取规则禁止',
   site_rules_unavailable: '无法读取网站抓取规则',
   js_required: '需要 JavaScript 渲染',

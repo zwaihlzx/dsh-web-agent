@@ -6,7 +6,7 @@ import test from 'node:test'
 import type { TestContext } from 'node:test'
 import { Agent, Session } from '../src/core/index.ts'
 import type { Llm, Message } from '../src/core/index.ts'
-import { createSessionRecord, loadSessionRecord } from '../src/core/session/store.ts'
+import { createSessionRecord, loadSessionRecord, loadSessionRecordAsync } from '../src/core/session/store.ts'
 import type { SessionEvent, SessionEventPayload } from '../src/core/types.ts'
 
 function temporaryDirectory(t: TestContext): string {
@@ -45,6 +45,15 @@ test('不存在、损坏和只有旧 trace 的记录均明确报错并保留原�
 
   const empty = createSessionRecord(directory, 'empty')
   assert.throws(() => loadSessionRecord(directory, empty.id), /没有可恢复的对话历史/)
+  assert.equal(readFileSync(empty.path, 'utf8'), '')
+})
+
+test('空会话允许读取时不会写回换行，同步与异步加载一致', async (t) => {
+  const directory = temporaryDirectory(t)
+  const empty = createSessionRecord(directory, 'empty-read')
+  assert.deepEqual(loadSessionRecord(directory, empty.id, { allowEmpty: true }).events, [])
+  assert.equal(readFileSync(empty.path, 'utf8'), '')
+  assert.deepEqual((await loadSessionRecordAsync(directory, empty.id, { allowEmpty: true })).events, [])
   assert.equal(readFileSync(empty.path, 'utf8'), '')
 })
 

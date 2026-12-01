@@ -66,6 +66,10 @@ test('CLI 帮助与错误参数处理', { timeout: 10_000 }, async () => {
   assert.match(help.stdout, /--section/)
   assert.match(help.stdout, /--report/)
   await assert.rejects(run('node', ['src/crawl-cli.ts', '--bogus'], { cwd: process.cwd() }), /未知参数/)
+  await assert.rejects(
+    run('node', ['src/crawl-cli.ts', 'https://example.com/', '--max-pages', '1001'], { cwd: process.cwd() }),
+    (error: { stderr: string }) => /--max-pages 需要 1–1000 的整数/.test(error.stderr),
+  )
   // 无参数：打印用法并以非零退出（execFile 按非零退出码判定为错误）。
   await assert.rejects(run('node', ['src/crawl-cli.ts'], { cwd: process.cwd() }))
 })

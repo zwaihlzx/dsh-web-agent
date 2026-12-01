@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -121,6 +121,22 @@ test('登录保护会话，账号之间隔离读写和停止操作，退出立�
   }
 })
 
+test('同一账号连续登录失败会被限流，成功登录清零且不影响其他账号', { timeout: 5000 }, async (t) => {
+  const directory = join(await temporaryDirectory(t), 'browser-sessions')
+  const alicePassword = addAccount(directory, 'alice')
+  const bobPassword = addAccount(directory, 'bob')
+  const server = await start(directory, { async complete() { assert.fail('登录测试无需调用模型') } })
+  t.after(server.close)
+  const wrong = 'wrong-password-123'
+
+  for (let attempt = 0; attempt < 4; attempt++) assert.equal((await server.login('alice', wrong)).status, 401)
+  assert.equal((await server.login('alice', alicePassword)).status, 200)
+  // 成功登录清除失败计数，后续错误仍按普通失败返回。
+  for (let attempt = 0; attempt < 5; attempt++) assert.equal((await server.login('alice', wrong)).status, 401)
+  assert.equal((await server.login('alice', alicePassword)).status, 429)
+  assert.equal((await server.login('bob', bobPassword)).status, 200)
+})
+
 test('自助注册后自动登录，禁止覆盖账号和访问 owner 历史', { timeout: 5000 }, async (t) => {
   const directory = join(await temporaryDirectory(t), 'browser-sessions')
   const original = createSessionRecord(directory, 'owner-history')
@@ -223,6 +239,9 @@ test('删除只移除指定会话，拒绝无来源、跨来源和符号链接',
     assert.equal((await remove(path)).status, 404)
     assert.equal((await server.get(`${sessionsPath}/${other.id}`)).status, 200)
     assert.equal(await readFile(sibling, 'utf8'), '不能删除的文件')
+    // A session without extra files must leave no empty folder behind.
+    assert.equal((await remove(`${sessionsPath}/${other.id}`)).status, 200)
+    await assert.rejects(stat(join(directory, other.id)))
   } finally {
     await server.close()
   }

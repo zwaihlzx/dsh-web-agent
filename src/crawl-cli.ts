@@ -2,7 +2,7 @@ import { pathToFileURL } from 'node:url'
 import { CrawlRunner } from './web/crawl/runner.ts'
 import { crawlsDirectory, loadCrawlTask } from './web/crawl/store.ts'
 import { terminalText } from './cli.ts'
-import type { CrawlEvent, CrawlScopeSpec } from './web/crawl/types.ts'
+import { maxCrawlPages, type CrawlEvent, type CrawlScopeSpec } from './web/crawl/types.ts'
 
 function usage(): void {
   console.log(`用法：
@@ -10,7 +10,7 @@ function usage(): void {
   npm run crawl -- --resume <任务ID>
   npm run crawl -- --report <任务ID>
 选项：
-  --max-pages <n>       最多抓取详情页数（默认 50）
+  --max-pages <n>       最多抓取详情页数（默认 50，最高 1000）
   --duration <秒>       总时限（默认 600）
   --delay <毫秒>        同站相邻请求最小间隔（默认 1000）
   --section <前缀>      允许的栏目路径前缀，可多次；默认同主机全站
@@ -41,7 +41,13 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (arg === '--report' && next) { parsed.reportId = next; i++ }
     else if (arg === '--section' && next) { parsed.sections.push(next); i++ }
     else if (arg === '--exclude' && next) { parsed.excludes.push(next); i++ }
-    else if (arg === '--max-pages' && next) { parsed.maxPages = Number(next); i++ }
+    else if (arg === '--max-pages' && next) {
+      parsed.maxPages = Number(next)
+      if (!Number.isSafeInteger(parsed.maxPages) || parsed.maxPages < 1 || parsed.maxPages > maxCrawlPages) {
+        throw new Error(`--max-pages 需要 1–${maxCrawlPages} 的整数`)
+      }
+      i++
+    }
     else if (arg === '--duration' && next) { parsed.durationSec = Number(next); i++ }
     else if (arg === '--delay' && next) { parsed.delayMs = Number(next); i++ }
     else if (arg === '--browser') parsed.browser = true
@@ -87,7 +93,7 @@ async function main(argv = process.argv.slice(2)): Promise<void> {
       onProgress: progress => process.stderr.write(terminalText(`  已发现 ${progress.discovered} · 已抓 ${progress.fetched} · 跳过 ${progress.skipped} · 失败 ${progress.failed}\n`)),
     })
     console.log(`任务 ID:${runner.id}`)
-    console.log(`范围：${scope.entry}${scope.includePrefixes.length ? ` 栏目前缀 ${scope.includePrefixes.join(', ')}` : '（默认同主机全站）'}`)
+    console.log(terminalText(`范围：${scope.entry}${scope.includePrefixes.length ? ` 栏目前缀 ${scope.includePrefixes.join(', ')}` : '（默认同主机全站）'}`))
   }
 
   const controller = new AbortController()
@@ -120,8 +126,8 @@ function report(directory: string, id: string): void {
   const task = loadCrawlTask(directory, id)
   const start = task.events[0].payload
   if (start.type !== 'task/start') throw new Error('损坏的任务记录')
-  console.log(`任务 ${id}`)
-  console.log(`入口：${start.scope.entry}`)
+  console.log(`任务 ${terminalText(id)}`)
+  console.log(terminalText(`入口：${start.scope.entry}`))
   console.log(`预算：最多 ${start.budget.maxPages} 页 / ${Math.round(start.budget.maxDurationMs / 1000)} 秒 / 间隔 ${start.budget.requestDelayMs} 毫秒`)
   const results = task.events.flatMap(({ payload }) => payload.type === 'page/result' ? [payload] : [])
   const fetched = results.filter(payload => payload.record.status === 'fetched')
@@ -134,17 +140,17 @@ function report(directory: string, id: string): void {
   console.log('已抓取页面：')
   for (const { record } of fetched) {
     const detail = record.status === 'fetched' ? record : undefined
-    console.log(`  [${detail?.content.publishedAt?.slice(0, 10) ?? '无日期'}] ${detail?.content.title}`)
-    console.log(`    ${record.url}`)
-    if (record.foundFrom) console.log(`    发现自：${record.foundFrom}`)
-    if (detail?.content.attachments.length) console.log(`    附件：${detail.content.attachments.join(' ')}`)
+    console.log(terminalText(`  [${detail?.content.publishedAt?.slice(0, 10) ?? '无日期'}] ${detail?.content.title}`))
+    console.log(terminalText(`    ${record.url}`))
+    if (record.foundFrom) console.log(terminalText(`    发现自：${record.foundFrom}`))
+    if (detail?.content.attachments.length) console.log(terminalText(`    附件：${detail.content.attachments.join(' ')}`))
   }
   if (skipped.length) {
     console.log()
     console.log('跳过（带原因）：')
     for (const { record } of skipped) {
       const reason = record.status === 'skipped' ? record.reason : ''
-      console.log(`  [${reason}] ${record.url}`)
+      console.log(terminalText(`  [${reason}] ${record.url}`))
     }
   }
   if (failed.length) {
@@ -152,7 +158,7 @@ function report(directory: string, id: string): void {
     console.log('失败（带错误码）：')
     for (const { record } of failed) {
       const fail = record.status === 'failed' ? record : undefined
-      console.log(`  [${fail?.code}] ${record.url}:${fail?.error}`)
+      console.log(terminalText(`  [${fail?.code}] ${record.url}:${fail?.error}`))
     }
   }
 }

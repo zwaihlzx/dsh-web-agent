@@ -53,6 +53,11 @@ const customerErrors = {
     message: '请等当前操作结束，或刷新会话列表后再试。',
     action: '',
   },
+  rename: {
+    title: '未能重命名会话',
+    message: '标题没有保存。请等当前操作结束后再试。',
+    action: '',
+  },
   create: {
     title: '新建会话未完成',
     message: '没有创建新会话。请稍后重新尝试。',
@@ -122,7 +127,10 @@ function formatTime(value) {
   }).format(date)
 }
 
+let sessionListKey = ''
+
 function renderSessions() {
+  sessionListKey = `${state.pending}|${state.currentId}`
   elements.sessionList.replaceChildren()
   for (const session of state.sessions) {
     const row = element('div', 'session-row')
@@ -291,7 +299,7 @@ elements.export.addEventListener('click', () => {
 })
 
 function showFailure(kind, code) {
-  const copy = kind === 'send' && Object.hasOwn(customerErrors, code) ? customerErrors[code] : customerErrors[kind]
+  const copy = (kind === 'send' || kind === 'rename') && Object.hasOwn(customerErrors, code) ? customerErrors[code] : customerErrors[kind]
   state.failure = { kind, code }
   elements.errorTitle.textContent = copy.title
   elements.errorText.textContent = copy.message
@@ -331,6 +339,7 @@ function renderDraft() {
 function renderPending() {
   const creating = state.pending && state.operation === 'create'
   const deleting = state.pending && state.operation === 'delete'
+  const renaming = state.pending && state.operation === 'rename'
   const sending = state.pending && state.operation === 'send'
   const progress = state.progress
   elements.question.disabled = state.pending
@@ -340,27 +349,29 @@ function renderPending() {
   elements.waiting.hidden = !state.pending
   elements.waitingTitle.textContent = creating ? '正在新建会话'
     : deleting ? '正在删除会话'
+    : renaming ? '正在保存标题'
     : state.stopPending ? '正在停止本轮'
     : progress?.phase === 'search' ? `正在查找资料（第 ${progress.index} 次）`
     : progress?.phase === 'read' ? `正在读取第 ${progress.index} 份资料`
     : '正在分析问题'
   elements.waitingHint.textContent = creating
     ? '请稍候，完成后会自动打开新会话。'
-    : deleting ? '请稍候。'
+    : deleting || renaming ? '请稍候。'
     : state.stopPending ? '后续调用已取消，正在等待本轮收尾。'
     : '只显示实际步骤。停止后仍可继续提问；已发出的请求可能已产生费用。'
   elements.stop.hidden = !sending
   elements.stop.disabled = state.stopPending
   elements.stop.textContent = state.stopPending ? '正在停止…' : '停止本轮'
   elements.retry.disabled = state.pending
-  elements.retry.hidden = !state.failure || state.failure.kind === 'delete'
+  elements.retry.hidden = !state.failure || ['delete', 'rename'].includes(state.failure.kind)
   const usage = state.usage
   elements.usage.hidden = !usage
   const succeeded = Number.isSafeInteger(usage?.read.succeeded) ? `，成功读到正文 ${usage.read.succeeded} 份` : ''
   elements.usage.textContent = usage
     ? `本轮尝试：搜索 ${usage.search.used}/${usage.search.limit} 次，读取 ${usage.read.used}/${usage.read.limit} 次${succeeded}`
     : ''
-  renderSessions()
+  // Token deltas call renderPending repeatedly; rebuild the list only when it would change.
+  if (sessionListKey !== `${state.pending}|${state.currentId}`) renderSessions()
 }
 
 async function openSession(id) {
@@ -394,7 +405,7 @@ async function renameSessionPrompt({ id, title }) {
   const trimmed = next.trim()
   if (!trimmed || trimmed.length > 60 || trimmed === title) return
   state.pending = true
-  state.operation = 'delete'
+  state.operation = 'rename'
   clearFailure()
   renderPending()
   try {
@@ -406,7 +417,7 @@ async function renameSessionPrompt({ id, title }) {
     renderSessions()
     renderCurrent()
   } catch (error) {
-    showFailure('send', error?.code === 'auth_required' ? 'auth_required' : 'turn_failed')
+    showFailure('rename', error?.code === 'auth_required' ? 'auth_required' : undefined)
   } finally {
     state.pending = false
     state.operation = null
@@ -455,14 +466,12 @@ async function submitQuestion(question) {
   renderPending()
   try {
     let streamed = ''
-    let streamedAt = 0
     await streamMessage(sessionId, question, (event) => {
       if (version !== state.requestVersion || state.currentId !== sessionId) return
       if (event.type === 'start') {
         state.turnId = event.turnId
       } else if (event.type === 'text' && event.turnId === state.turnId) {
         streamed += event.text
-        streamedAt++
         state.draft = streamed
         renderPending()
       } else if (event.type === 'progress' && event.turnId === state.turnId) {

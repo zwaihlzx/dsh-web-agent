@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import {
   appendFileSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import type { Message, SessionEvent, SessionEventPayload, ToolCall } from '../types.ts'
 
@@ -205,6 +206,18 @@ export function lockSessionRecord(directory: string, id: string): () => void {
   return unlock
 }
 
+function readEvents(text: string, id: string, allowEmpty: boolean): SessionEvent[] {
+  const events = parseEvents(text, id)
+  if (!events.length) {
+    if (allowEmpty) return events
+    throw new Error(`会话记录没有可恢复的对话历史：${id}`)
+  }
+  if (events.every(event => ['tool/start', 'tool/end', 'tool/error'].includes(event.payload.type))) {
+    throw new Error(`旧会话记录只包含工具 trace，不能恢复对话：${id}`)
+  }
+  return events
+}
+
 export function loadSessionRecord(
   directory: string,
   id: string,
@@ -212,18 +225,25 @@ export function loadSessionRecord(
 ): SessionRecord {
   const realPath = existingSessionPath(directory, id)
   const text = readFileSync(realPath, 'utf8')
-  const events = parseEvents(text, id)
-  if (!events.length) {
-    if (allowEmpty) return { id, path: realPath, events }
-    throw new Error(`会话记录没有可恢复的对话历史：${id}`)
-  }
-  if (events.every(event => ['tool/start', 'tool/end', 'tool/error'].includes(event.payload.type))) {
-    throw new Error(`旧会话记录只包含工具 trace，不能恢复对话：${id}`)
-  }
+  const events = readEvents(text, id, allowEmpty)
   const repairs = repairEvents(events, id)
-  const pendingText = (text.endsWith('\n') ? '' : '\n') + repairs.map(event => JSON.stringify(event) + '\n').join('')
+  const pendingText = text
+    ? (text.endsWith('\n') ? '' : '\n') + repairs.map(event => JSON.stringify(event) + '\n').join('')
+    : ''
   if (repair && pendingText) appendFileSync(realPath, pendingText)
   return { id, path: realPath, events: [...events, ...repairs] }
+}
+
+/** Read-only async load for session listings: avoids blocking the event loop and never writes repairs. */
+export async function loadSessionRecordAsync(
+  directory: string,
+  id: string,
+  { allowEmpty = false } = {},
+): Promise<SessionRecord> {
+  const realPath = existingSessionPath(directory, id)
+  const text = await readFile(realPath, 'utf8')
+  const events = readEvents(text, id, allowEmpty)
+  return { id, path: realPath, events: [...events, ...repairEvents(events, id)] }
 }
 
 export function appendSessionEvent(path: string, event: SessionEvent): void {

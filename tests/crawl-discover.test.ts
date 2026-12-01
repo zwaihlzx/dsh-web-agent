@@ -33,6 +33,16 @@ test('范围判定：同 host、include 前缀、exclude 优先、跨站拒绝',
   assert.equal(inScope('https://other.example/news/a', { entry, includePrefixes: [], excludePrefixes: [] }), false)
 })
 
+test('范围判定拒绝编码路径绕过 include/exclude', () => {
+  assert.equal(inScope('https://example.com/news/..%2fadmin', scope), false)
+  assert.equal(inScope('https://example.com/news/%2e%2e%2fprivate/x', scope), false)
+  assert.equal(inScope('https://example.com/news%2F..%2Fadmin', scope), false)
+  assert.equal(inScope('https://example.com/news/private%2Fsecret', scope), false)
+  assert.equal(inScope('https://example.com/news/private%5csecret', scope), false)
+  // 普通编码字符解码后仍在范围内，不应被一并拒绝。
+  assert.equal(inScope('https://example.com/news/%6eews', scope), true)
+})
+
 test('页面链接提取：去重、范围内过滤、追踪链接归一后合并', () => {
   const html = `
     <a href="/news/1">1</a>

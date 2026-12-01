@@ -4,7 +4,7 @@ import type { URL } from 'node:url'
 export interface CrawlScopeSpec {
   /** 入口地址（首页或栏目首页）,必须是公网 http/https URL。 */
   entry: string
-  /** 允许抓取的栏目路径前缀；为空时默认限定在入口 URL 的目录内。 */
+  /** 允许抓取的栏目路径前缀；为空时默认同主机全站。 */
   includePrefixes: string[]
   /** 明确排除的路径前缀，优先级高于 include。 */
   excludePrefixes: string[]
@@ -18,7 +18,7 @@ export interface CrawlBudget {
   maxPages: number
   /** 任务总时限（毫秒）。 */
   maxDurationMs: number
-  /** 同一 host 相邻请求的最小间隔（毫秒）,同时受 robots Crawl-delay 约束，取较大者。 */
+  /** 同一 host 相邻请求的最小间隔（毫秒）。 */
   requestDelayMs: number
 }
 
@@ -27,6 +27,9 @@ export const crawlDefaults: CrawlBudget = {
   maxDurationMs: 10 * 60_000,
   requestDelayMs: 1_000,
 }
+
+/** 单任务页数硬上限，避免一次任务把站点拖成全量镜像。 */
+export const maxCrawlPages = 1_000
 
 /** 页面四态。 */
 export type PageStatus = 'discovered' | 'fetched' | 'skipped' | 'failed'
@@ -37,6 +40,7 @@ export type SkipReason =
   | 'site_rules_unavailable'
   | 'address_blocked'
   | 'out_of_scope'
+  | 'unsupported_type'
   | 'duplicate'
   | 'js_required'
   | 'navigation_page'
