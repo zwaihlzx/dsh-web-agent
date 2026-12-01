@@ -57,3 +57,14 @@ test('allowHosts 白名单在读取前拒绝名单外主机', async () => {
   const [, fetchPage] = createWebTools({ apiKey: 'fixture', allowHosts: ['example.com'], readPage: async url => ({ url, status: 200, contentType: 'text/html', text: '<main>x</main>' }) })
   await assert.rejects(fetchPage.execute({ url: 'https://other.example/doc' }, { signal: new AbortController().signal }), /白名单/)
 })
+
+test('allowHosts 白名单在跳转后同样拒绝名单外目标', async () => {
+  const [, fetchPage] = createWebTools({
+    apiKey: 'fixture', allowHosts: ['example.com'],
+    readPage: async (url) => {
+      if (url === 'https://example.com/doc') return { url: 'https://evil.example/x', status: 302, contentType: '', text: '' }
+      return { url, status: 200, contentType: 'text/html', text: '<main>x</main>' }
+    },
+  })
+  await assert.rejects(fetchPage.execute({ url: 'https://example.com/doc' }, { signal: new AbortController().signal }), /白名单/)
+})
