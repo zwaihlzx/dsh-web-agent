@@ -283,11 +283,55 @@ function evidenceBlocks(traces: readonly ToolTrace[]) {
   return sources
 }
 
+// Normalize both sides for quote verification: full-width ASCII → half-width, curly quotes →
+// straight, whitespace collapsed, lowercased. Punctuation is kept so CJK clauses stay intact.
+function normalizeQuoteText(value: string): string {
+  return value
+    .replace(/[‘’ʼ]/g, "'")
+    .replace(/[“”]/g, '"')
+    .replace(/　/g, ' ')
+    .replace(/[！-～]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\s+/g, '')
+    .toLowerCase()
+}
+
+// CJK characters become single tokens; ASCII letter/digit runs stay as one token.
+function quoteTokens(value: string): string[] {
+  return value.match(/[㐀-鿿]|[a-z0-9]+/g) ?? []
+}
+
+// Earliest end index of `needle` as a subsequence of `haystack` at/after `from`, or -1.
+function subsequenceEnd(needle: string[], haystack: string[], from: number): number {
+  let hi = from
+  for (const token of needle) {
+    while (hi < haystack.length && haystack[hi] !== token) hi++
+    if (hi >= haystack.length) return -1
+    hi++
+  }
+  return hi
+}
+
 function verifyQuote(href: string, quote: string, sources: ReadonlyMap<string, EvidenceBlock[]>): string | undefined {
   const url = new URL(href)
   const page = /^#page=([1-9]\d*)$/i.exec(url.hash)?.[1]
   url.hash = ''
-  const block = sources.get(url.href)?.find(item => (!page || item.page === Number(page)) && item.text.includes(quote))
+  // A passage may join non-contiguous spans with ellipses or semicolons; each fragment must appear
+  // verbatim in the read text (as a subsequence, so dropped words still match), in order.
+  const fragments = normalizeQuoteText(quote)
+    .split(/…{2,}|…|\.\.\.|[；;]/)
+    .map(part => quoteTokens(part))
+    .filter(tokens => tokens.length >= 2)
+  const block = sources.get(url.href)?.find((item) => {
+    if (page && item.page !== Number(page)) return false
+    const haystack = quoteTokens(normalizeQuoteText(item.text))
+    let offset = 0
+    return fragments.length > 0 && fragments.every((fragment) => {
+      const end = subsequenceEnd(fragment, haystack, offset)
+      if (end < 0) return false
+      offset = end
+      return true
+    })
+  })
   if (block) return block.page ? `${url.href}#page=${block.page}` : href
 }
 
