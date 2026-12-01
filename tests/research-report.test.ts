@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { createLedger } from '../src/research/ledger.ts'
 import { renderReport } from '../src/research/report.ts'
 import type { ResearchRun, ResearchTask, SourceSnapshot, VerifiedClaim } from '../src/research/types.ts'
 
@@ -16,4 +22,22 @@ test('简报列出结论、核验状态和原文证据，未核实显示原因',
   assert.match(md, /引文已匹配/)
   assert.match(md, /编造结论/)
   assert.match(md, /未核实：找不到逐字引文/)
+})
+
+test('research-cli verify 写出可核查 report.md', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'rcli-'))
+  try {
+    const ledger = createLedger(root)
+    await ledger.saveTask({ id: 't1', question: '问题', searchLimit: 4, readLimit: 5 })
+    const run = await ledger.startRun('t1')
+    await ledger.saveSnapshot('t1', run.id, { id: 's1', url: 'https://a/s1', title: 's1', kind: 'html', fetchedAt: '', contentHash: 'h', truncated: false, fragments: [{ index: 1, text: '原文片段' }] })
+    await ledger.saveClaims('t1', run.id, [{ id: 'c1', statement: '结论', citations: [{ sourceId: 's1', location: 1, quote: '原文片段' }] }])
+    await ledger.finishRun('t1', run.id, 'done')
+    const cli = fileURLToPath(new URL('../src/research-cli.ts', import.meta.url))
+    execFileSync(process.execPath, [cli, 'verify', '--task', 't1', '--run', run.id, '--root', root], { stdio: 'pipe' })
+    const report = await readFile(join(root, 't1', 'runs', run.id, 'report.md'), 'utf8')
+    assert.match(report, /引文已匹配/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
