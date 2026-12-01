@@ -1,4 +1,5 @@
 import type { AgentTool } from '../core/types.ts'
+import type { RawPage } from '../research/types.ts'
 import { ToolExecutionError } from '../core/tools/execution-error.ts'
 import { extractPage, pageJson, robotsAllows } from './content.ts'
 import { extractPdf } from './pdf.ts'
@@ -20,6 +21,7 @@ export function createWebTools(options: {
   readPdf?: typeof extractPdf
   readTimeoutMs?: number
   onAttempt?: (kind: keyof typeof webLimits) => void
+  onRead?: (raw: RawPage) => void
 }): AgentTool[] {
   const searchFetch = options.searchFetch ?? fetch
   const readPage = options.readPage ?? readPublicPage
@@ -249,6 +251,7 @@ export function createWebTools(options: {
         throw new ToolExecutionError('pdf_extract_failed', message)
       })
       if (!extractedPages.length) throw new ToolExecutionError('pdf_no_text', 'PDF 无可提取文字，可能是扫描版')
+      options.onRead?.({ url: page.url, title: '', text: '', truncated: false, pdf: { pages: extractedPages } })
       return pageJson({ url: page.url, ...requested, title: '', pages: extractedPages })
     }
     if (!/^(text\/html|application\/xhtml\+xml|text\/plain)\b/i.test(page.contentType)) {
@@ -256,6 +259,12 @@ export function createWebTools(options: {
     }
     const content = /^text\/plain\b/i.test(page.contentType) ? { title: '', text: page.text.trim() } : extractPage(page.text, page.url)
     if (!content.text) throw new ToolExecutionError('no_static_text', '网页没有可读取的静态正文')
+    options.onRead?.({
+      url: page.url,
+      title: content.title,
+      text: content.text,
+      truncated: content.text.length < page.text.replace(/<[^>]*>/g, '').length, // 粗略标记；HTML 精确截断在阶段 3 由内容哈希兜底
+    })
     return pageJson({ url: page.url, ...requested, ...content })
   }
 }
