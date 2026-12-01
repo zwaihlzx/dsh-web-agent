@@ -14,6 +14,7 @@ export interface SourceSnapshot {
   title: string
   kind: 'html' | 'pdf'
   fetchedAt: string
+  publishedAt?: string
   contentHash: string
   truncated: boolean
   fragments: SourceFragment[]

@@ -26,6 +26,7 @@ export function renderReport(
   for (const s of snapshots) {
     const hash = s.contentHash.slice(0, 12)
     lines.push(`- [${s.title || s.url}](<${s.url}>) · ${s.kind} · ${s.fragments.length} 个片段 · sha256 ${hash}${s.truncated ? ' · 已截断' : ''}`)
+    if (task.timeRange && !s.publishedAt) lines.push('  ⚠ 发布日期未知，不能证明发生在范围内')
   }
   return `${lines.join('\n')}\n`
 }

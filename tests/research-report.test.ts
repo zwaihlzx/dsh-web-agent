@@ -24,6 +24,14 @@ test('简报列出结论、核验状态和原文证据，未核实显示原因',
   assert.match(md, /未核实：找不到逐字引文/)
 })
 
+test('有时间范围的任务对无发布日期的来源标注', () => {
+  const task: ResearchTask = { id: 't1', question: '问题', searchLimit: 4, readLimit: 5, timeRange: { start: '2024-01-01', end: '2024-12-31' } }
+  const run: ResearchRun = { id: 'r1', taskId: 't1', startedAt: '', model: '', promptVersion: '', status: 'done', searchQueries: [], fetches: [] }
+  const snap: SourceSnapshot = { id: 's1', url: 'https://a/x', title: '标题', kind: 'html', fetchedAt: '', contentHash: 'abc', truncated: false, fragments: [{ index: 1, text: '原文' }] }
+  const md = renderReport(run, task, [snap], [])
+  assert.match(md, /发布日期未知，不能证明发生在范围内/)
+})
+
 test('research-cli verify 写出可核查 report.md', async () => {
   const root = await mkdtemp(join(tmpdir(), 'rcli-'))
   try {
