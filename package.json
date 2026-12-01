@@ -23,7 +23,8 @@
     "search": "node --env-file-if-exists=.env src/search-cli.ts",
     "eval": "node --env-file-if-exists=.env evals/run.mjs",
     "eval:summarize": "node evals/summarize.mjs",
-    "data": "node src/data-cli.ts"
+    "data": "node src/data-cli.ts",
+    "research": "node src/research-cli.ts"
   },
   "devDependencies": {
     "@stylistic/eslint-plugin": "5.10.0",
