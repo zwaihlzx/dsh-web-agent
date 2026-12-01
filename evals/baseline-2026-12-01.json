@@ -1,0 +1,27 @@
+{
+  "run": "2026-12-01",
+  "source": "VALIDATION.md《DSML 泄漏、读取率与事实顺序修复》修复后完整重跑",
+  "notes": "19 答对、1 部分正确（第 6 题把失恋情节当作视频拍摄原因）；0 答错、0 未完成。",
+  "verdicts": {
+    "1": "correct",
+    "2": "correct",
+    "3": "correct",
+    "4": "correct",
+    "5": "correct",
+    "6": "partial",
+    "7": "correct",
+    "8": "correct",
+    "9": "correct",
+    "10": "correct",
+    "11": "correct",
+    "12": "correct",
+    "13": "correct",
+    "14": "correct",
+    "15": "correct",
+    "16": "correct",
+    "17": "correct",
+    "18": "correct",
+    "19": "correct",
+    "20": "correct"
+  }
+}

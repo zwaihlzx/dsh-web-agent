@@ -20,7 +20,10 @@
     "demo": "node examples/web-demo.ts",
     "demo:core": "node examples/crawler-demo.ts",
     "crawl": "node --env-file-if-exists=.env src/crawl-cli.ts",
-    "search": "node --env-file-if-exists=.env src/search-cli.ts"
+    "search": "node --env-file-if-exists=.env src/search-cli.ts",
+    "eval": "node --env-file-if-exists=.env evals/run.mjs",
+    "eval:summarize": "node evals/summarize.mjs",
+    "data": "node src/data-cli.ts"
   },
   "devDependencies": {
     "@stylistic/eslint-plugin": "5.10.0",

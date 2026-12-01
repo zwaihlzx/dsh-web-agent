@@ -1,0 +1,26 @@
+{
+  "run": "YYYY-MM-DD",
+  "notes": "复制本文件为 evals/scorecards/<run>.json，逐题填写 verdict。",
+  "verdicts": {
+    "1": "unjudged",
+    "2": "unjudged",
+    "3": "unjudged",
+    "4": "unjudged",
+    "5": "unjudged",
+    "6": "unjudged",
+    "7": "unjudged",
+    "8": "unjudged",
+    "9": "unjudged",
+    "10": "unjudged",
+    "11": "unjudged",
+    "12": "unjudged",
+    "13": "unjudged",
+    "14": "unjudged",
+    "15": "unjudged",
+    "16": "unjudged",
+    "17": "unjudged",
+    "18": "unjudged",
+    "19": "unjudged",
+    "20": "unjudged"
+  }
+}
