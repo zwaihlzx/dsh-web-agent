@@ -2,6 +2,27 @@
 
 最近验证：2026-12-01（Asia/Shanghai）。
 
+## robots 读取对齐 RFC 9309 与硬题评测（2026-12-01）
+
+用直接探测锁定了替换题库上一轮 17/27 读取失败的逐笔根因：10 次失败里 4 次是代码可修、6 次属换源/瞬时。修 robots 处理并对齐 [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309.html)，同时把页面上限从 1 MB 提到 8 MB。
+
+- 直接探测（`DSH_DOH_FALLBACK=1` + DoH 固定真实 IP）：维基「天宫」1.41 MB、统计局页 1.13 MB 刚超 1 MB 上限；`news.sciencenet.cn/robots.txt` 返回 200 但正文是 56 KB HTML 首页（无 robots 规则）；`m.cnr.cn/robots.txt` 302 到 `www.cnr.cn/cnr_404/index.html`（404 页即无 robots）；`m.jschina.com.cn/robots.txt` 持续 502、`epaper.shaoxing.com.cn/robots.txt` 空回复；`olympics.com` 页面 403 为 Akamai WAF。
+- 修复（提交 `71fcb7c`）：robots 200 按正文解析、忽略 Content-Type；4xx 全部视为「无规则、放行」（RFC §2.3.1.3）；5xx 视为禁止、不重试（RFC §2.3.1.4）；3xx 跟随最多 3 次、允许跨源、每跳仍校验公网地址（RFC §2.3.1.2）；页面上限 1 MB → 8 MB（下游正文仍截 6000 字）。5xx 与网络错误保持 fail-closed，没有为凑读取率绕过 robots。
+- 新增硬题库 `evals/questions-hard-2026-12-01.json`（10 题）：每题点名来源、答案在正文（次级数据/颁奖词/具体日期时长），排除搜索摘要可直接作答的干扰，也排除搜索非确定性对读取率的影响。
+- 硬题重跑：
+
+| 指标 | 替换题（易题） | 硬题 |
+| --- | --- | --- |
+| 有效完成 | 20/20 | 10/10 |
+| 正文读取成功/尝试 | 17/27（63%） | 14/15（93%） |
+| 无成功正文读取的题 | 6 | 0 |
+| 仅据搜索摘要的题 | 10 | 1 |
+| 中位耗时 | 21.3 s | 19.8 s |
+
+- 逐题判定：10 答对、0 部分正确、0 答错、0 未完成。结果在 `evals/results/hard-2026-12-01.json`，评分卡在 `evals/scorecards/hard-2026-12-01.json`。
+- 唯一读取失败：第 7 题澎湃新闻 robots 请求超时（瞬时），该题改读 gov.cn 两篇仍答对；第 5 题维基百科「深中隧道」引用按「仅据搜索摘要」正确降级。
+- 验证：`npm test` 205 项（203 通过、2 个真实 Chrome 用例默认跳过）；`npm run typecheck`、`npm run lint` 通过。未推送、未部署。
+
 ## 可靠性方案执行与 20 题复测（2026-12-01）
 
 按 `IMPROVEMENT_PLAN.md` 执行 P0-1、P0-2、P1-1、P1-2、P1-3，并用同一组 20 题、同等预算（每题最多 8 次模型调用、4 次搜索、5 次读取）重跑。本机 fake-ip 环境使用 `DSH_FAKE_IP_RANGE=1 DSH_DOH_FALLBACK=1`，密钥只在本地 `.env`。
