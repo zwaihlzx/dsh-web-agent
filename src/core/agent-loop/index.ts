@@ -13,6 +13,8 @@ export interface AgentLoopOptions {
   onDelta?: (text: string) => void
 }
 
+export const FINAL_STEP_NOTE = '本轮工具调用额度已用尽，不再提供任何工具。请只输出最终回答；不要输出工具调用、工具名或调用标记。'
+
 export async function runAgentTurn(
   options: AgentLoopOptions,
   input: string,
@@ -31,7 +33,7 @@ export async function runAgentTurn(
       // The last call runs without tools so the turn always ends with an answer.
       const lastStep = step === maxSteps
       const reply = await llm.complete({
-        messages: modelHistory(session, systemPrompt),
+        messages: modelHistory(session, systemPrompt, lastStep),
         tools: lastStep ? [] : [...tools.values()],
         signal,
         onDelta,
@@ -47,7 +49,8 @@ export async function runAgentTurn(
       session.append({ type: 'message', message: assistant })
 
       if (!toolCalls?.length) {
-        const answer = reply.content?.trim() || '(模型未返回文本)'
+        const raw = reply.content ?? ''
+        const answer = stripToolMarkup(raw) || (raw.trim() ? '(模型只返回了工具调用，未给出最终回答)' : '(模型未返回文本)')
         session.append({ type: 'step/end', turnId, step })
         session.append({ type: 'turn/end', turnId, output: answer, ...(reply.finishReason === 'length' ? { truncated: true as const } : {}) })
         return answer
@@ -86,11 +89,32 @@ export async function runAgentTurn(
   }
 }
 
-function modelHistory(session: Session, systemPrompt: string): Message[] {
-  const history = session.history({ includeFailedTurns: false })
-  return systemPrompt
-    ? [{ role: 'system', content: systemPrompt }, ...history]
+function modelHistory(session: Session, systemPrompt: string, finalStep: boolean): Message[] {
+  // The stored assistant message keeps the raw gateway output for audit; the model only sees it
+  // cleaned, otherwise leaked tool markup gets echoed back and can derail the next turn.
+  const history = session.history({ includeFailedTurns: false }).map((message) => {
+    if (message.role !== 'assistant') return message
+    return { ...message, content: stripToolMarkup(message.content) }
+  })
+  const prompt = finalStep
+    ? [systemPrompt, FINAL_STEP_NOTE].filter(Boolean).join('\n\n')
+    : systemPrompt
+  return prompt
+    ? [{ role: 'system', content: prompt }, ...history]
     : history
+}
+
+// Some gateways emit tool-call markup as plain text when no tools are offered.
+export function stripToolMarkup(text: string): string {
+  const withoutBlocks = text
+    .replace(/<tool_calls?>[\s\S]*?<\/tool_calls?>/gi, '')
+    .replace(/<\|tool_call\|>[\s\S]*?<\|\/tool_call\|>/g, '')
+    .replace(/<tool_calls?>[\s\S]*$/i, '')
+  return withoutBlocks
+    .split('\n')
+    .filter(line => !/[｜|]{2}DSML[｜|]{2}/.test(line))
+    .join('\n')
+    .trim()
 }
 
 async function executeTool(

@@ -9,7 +9,7 @@ import { terminalText } from '../src/cli.ts'
 import { extractPage, pageJson, robotsAllows } from '../src/web/content.ts'
 import { isPublicAddress, publicUrl, readJsonResponse, readPublicPage } from '../src/web/http.ts'
 import { createWebTools } from '../src/web/tools.ts'
-import { dedupeResults, searchResultKey } from '../src/web/search-results.ts'
+import { dedupeResults, searchCandidateHint, searchResultKey } from '../src/web/search-results.ts'
 import { ToolExecutionError } from '../src/core/tools/execution-error.ts'
 
 const context = () => ({ signal: new AbortController().signal })
@@ -184,6 +184,25 @@ test('搜索结果按归一化地址去重，维基语言版本视为同一来�
   assert.equal(dedupeResults(results, 10).length, 4)
 })
 
+test('搜索候选标注结果页与站内搜索页，正文页不标注', () => {
+  assert.equal(searchCandidateHint('https://www.bing.com/search?q=%E5%AD%99%E5%AE%87%E6%99%A8'), '搜索引擎结果页')
+  assert.equal(searchCandidateHint('https://www.google.com/search?q=test'), '搜索引擎结果页')
+  assert.equal(searchCandidateHint('https://zh.moegirl.org.cn/index.php?search=x&title=Special:搜索&fulltext=1'), '站内搜索页')
+  assert.equal(searchCandidateHint('https://zh.moegirl.org.cn/wiki/Special:搜索'), '站内搜索页')
+  assert.equal(searchCandidateHint('https://news.example.com/article/123'), undefined)
+  assert.equal(searchCandidateHint('https://www.bing.com/news/article/123'), undefined)
+})
+
+test('搜索结果输出带 hint，正文候选不受影响', async () => {
+  const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => Response.json({ results: [
+    { title: 'Bing', url: 'https://www.bing.com/search?q=x', content: '结果页' },
+    { title: '正文', url: 'https://example.com/article', content: '正文页' },
+  ] }) })
+  const result = JSON.parse(await search.execute({ query: '测试' }, context()))
+  assert.equal(result.results[0].hint, '搜索引擎结果页')
+  assert.equal(result.results[1].hint, undefined)
+})
+
 test('搜索取回八条再去重到三条，缓存命中不重复请求也不扣次数', async () => {
   let calls = 0
   const payload = { results: [
@@ -242,6 +261,32 @@ test('抓取检查 robots，返回正文，拒绝超出次数', async () => {
   assert.equal(result.truncated, false)
   for (let i = 2; i <= 5; i++) await fetchPage.execute({ url: `${pageUrl}?page=${i}` }, context())
   await assert.rejects(fetchPage.execute({ url: `${pageUrl}?page=6` }, context()), /上限 5/)
+})
+
+test('正文连接瞬断时重试一次，成功且不额外消耗读取次数', async () => {
+  let pageCalls = 0
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    if (url.endsWith('/robots.txt')) return { url, status: 404, contentType: '', text: '' }
+    pageCalls++
+    if (pageCalls === 1) throw Object.assign(new Error('Client network socket disconnected before secure TLS connection was established'), { code: 'ECONNRESET' })
+    return { url, status: 200, contentType: 'text/html', text: '<title>重试成功</title><main>正文可读。</main>' }
+  } })
+  const result = JSON.parse(await fetchPage.execute({ url: pageUrl }, context()))
+  assert.equal(result.text, '正文可读。')
+  assert.equal(pageCalls, 2)
+  for (let i = 2; i <= 5; i++) await fetchPage.execute({ url: `${pageUrl}?page=${i}` }, context())
+  await assert.rejects(fetchPage.execute({ url: `${pageUrl}?page=6` }, context()), /上限 5/)
+})
+
+test('非连接类错误不重试，避免为确定性失败多花预算', async () => {
+  let pageCalls = 0
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    if (url.endsWith('/robots.txt')) return { url, status: 404, contentType: '', text: '' }
+    pageCalls++
+    throw new Error('网页字符编码不受支持')
+  } })
+  await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), /字符编码/)
+  assert.equal(pageCalls, 1)
 })
 
 test('读取官网入口后可用返回的同源栏目链接读取证据', async () => {

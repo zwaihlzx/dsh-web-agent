@@ -1,3 +1,4 @@
+import { terminalText } from './cli.ts'
 import { createWebTools } from './web/tools.ts'
 
 function usage(): void {
@@ -48,18 +49,18 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(output, null, 2))
         continue
       }
-      console.log(`## ${output.query}`)
+      console.log(`## ${terminalText(output.query)}`)
       if (!output.results.length) {
         console.log('（无结果）')
         continue
       }
       output.results.forEach((item, index) => {
-        console.log(`${index + 1}. ${item.title}`)
-        console.log(`   ${item.url}`)
-        console.log(`   ${item.snippet.replace(/\s+/g, ' ').slice(0, 300)}`)
+        console.log(`${index + 1}. ${terminalText(item.title)}`)
+        console.log(`   ${terminalText(item.url)}`)
+        console.log(`   ${terminalText(item.snippet.replace(/\s+/g, ' ').slice(0, 300))}`)
       })
     } catch (error) {
-      console.error(`查询失败：${error instanceof Error ? error.message : String(error)}`)
+      console.error(terminalText(`查询失败：${error instanceof Error ? error.message : String(error)}`))
       process.exitCode = 1
     }
   }

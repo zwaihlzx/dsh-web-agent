@@ -3,7 +3,7 @@ import { ToolExecutionError } from '../core/tools/execution-error.ts'
 import { extractPage, pageJson, robotsAllows } from './content.ts'
 import { extractPdf } from './pdf.ts'
 import { publicUrl, readJsonResponse, readPublicPage, type PageResponse } from './http.ts'
-import { dedupeResults, type SearchResult } from './search-results.ts'
+import { dedupeResults, searchCandidateHint, type SearchResult } from './search-results.ts'
 
 export const webLimits = { search: 4, read: 5 } as const
 const maxRedirects = 3
@@ -54,7 +54,13 @@ export function createWebTools(options: {
           candidates.push({ title: String(row.title ?? '').slice(0, 200), url, snippet: String(row.content ?? '').slice(0, 900) })
         } catch { /* Ignore invalid search URLs; DNS is checked again before fetching. */ }
       }
-      const value = JSON.stringify({ query, results: dedupeResults(candidates, searchResultLimit) })
+      const value = JSON.stringify({
+        query,
+        results: dedupeResults(candidates, searchResultLimit).map((result) => {
+          const hint = searchCandidateHint(result.url)
+          return hint ? { ...result, hint } : result
+        }),
+      })
       searchCache.set(query, { at: Date.now(), value })
       return value
     },
@@ -123,6 +129,16 @@ export function createWebTools(options: {
     return await readJsonResponse(response)
   }
 
+  async function readWithRetry(href: string, signal: AbortSignal): Promise<PageResponse> {
+    try {
+      return await readPage(href, signal)
+    } catch (error) {
+      if (!isTransientReadError(error)) throw error
+      signal.throwIfAborted()
+      return await readPage(href, signal)
+    }
+  }
+
   async function readSource(url: URL, signal: AbortSignal): Promise<string> {
     const robotsByOrigin = new Map<string, PageResponse>()
     let target = url
@@ -130,7 +146,7 @@ export function createWebTools(options: {
       const prefix = hop ? `跳转目标 ${target.href} ` : ''
       let robots = robotsByOrigin.get(target.origin)
       if (!robots) {
-        robots = await readPage(new URL('/robots.txt', target).href, signal)
+        robots = await readWithRetry(new URL('/robots.txt', target).href, signal)
         robotsByOrigin.set(target.origin, robots)
       }
       if (robots.status !== 404 && robots.status !== 410) {
@@ -145,7 +161,7 @@ export function createWebTools(options: {
       }
       let page: PageResponse
       try {
-        page = await readPage(target.href, signal)
+        page = await readWithRetry(target.href, signal)
       } catch (error) {
         if (hop && error instanceof ToolExecutionError && error.code === 'address_blocked') {
           throw new ToolExecutionError('redirect_blocked', prefix + error.message)
@@ -185,4 +201,14 @@ export function createWebTools(options: {
     if (!content.text) throw new Error('网页没有可读取的静态正文')
     return pageJson({ url: page.url, ...requested, ...content })
   }
+}
+
+function isTransientReadError(error: unknown): boolean {
+  if (error instanceof ToolExecutionError) return error.code === 'public_dns_unavailable'
+  const code = (error as { code?: unknown } | null)?.code
+  if (typeof code === 'string'
+    && ['ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code)) {
+    return true
+  }
+  return error instanceof Error && /socket disconnected|socket hang up|TLS connection|Client network socket/i.test(error.message)
 }
