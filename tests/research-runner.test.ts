@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { createWebTools } from '../src/web/tools.ts'
 import { runResearch } from '../src/research/runner.ts'
 import { createLedger } from '../src/research/ledger.ts'
+import { submitClaimTool } from '../src/research/claims-tool.ts'
 import type { Llm } from '../src/core/index.ts'
 
 test('web_fetch 在截断前通过 onRead 回调完整正文', async () => {
@@ -43,4 +44,16 @@ test('runResearch 走通检索→快照→落账本并标记 done', async () => 
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('submit_claim 工具把结构化结论收集到回调', async () => {
+  const claims: { id: string; statement: string; citations: unknown[] }[] = []
+  const tool = submitClaimTool(c => claims.push(c))
+  await tool.execute({ statement: '结论', citations: [{ sourceId: 's1', location: 1, quote: '原文' }] }, { signal: new AbortController().signal })
+  assert.deepEqual(claims, [{ id: 'c1', statement: '结论', citations: [{ sourceId: 's1', location: 1, quote: '原文' }] }])
+})
+
+test('allowHosts 白名单在读取前拒绝名单外主机', async () => {
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture', allowHosts: ['example.com'], readPage: async url => ({ url, status: 200, contentType: 'text/html', text: '<main>x</main>' }) })
+  await assert.rejects(fetchPage.execute({ url: 'https://other.example/doc' }, { signal: new AbortController().signal }), /白名单/)
 })

@@ -22,6 +22,7 @@ export function createWebTools(options: {
   readTimeoutMs?: number
   onAttempt?: (kind: keyof typeof webLimits) => void
   onRead?: (raw: RawPage) => void
+  allowHosts?: string[]
 }): AgentTool[] {
   const searchFetch = options.searchFetch ?? fetch
   const readPage = options.readPage ?? readPublicPage
@@ -78,6 +79,7 @@ export function createWebTools(options: {
     parameters: { type: 'object', properties: { url: { type: 'string', description: '完整 http/https 公网网页地址' } }, required: ['url'], additionalProperties: false },
     async execute(args, context) {
       const url = publicUrl(args.url)
+      assertHostAllowed(url, options.allowHosts)
       context.signal.throwIfAborted()
       const disallowedAt = disallowedUrls.get(url.href)
       if (disallowedAt !== undefined && Date.now() - disallowedAt < robotsCacheTtlMs) {
@@ -229,6 +231,7 @@ export function createWebTools(options: {
         } catch (error) {
           throw new ToolExecutionError('redirect_blocked', `跳转目标${error instanceof Error ? error.message : '无效'}`)
         }
+        assertHostAllowed(target, options.allowHosts)
         continue
       }
       return readContent(page, page.url === url.href ? {} : { requestedUrl: url.href }, signal)
@@ -270,6 +273,14 @@ export function createWebTools(options: {
 }
 
 const networkErrorCodes = ['ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH']
+
+function assertHostAllowed(url: URL, allowHosts?: string[]): void {
+  if (!allowHosts?.length) return
+  const host = url.hostname
+  if (!allowHosts.some(entry => host === entry || host.endsWith(`.${entry}`))) {
+    throw new ToolExecutionError('host_not_allowed', `不在站点白名单：${host}`)
+  }
+}
 
 function isConnectionError(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code
