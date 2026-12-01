@@ -46,7 +46,7 @@ function validPayload(value: unknown): value is SessionEventPayload {
     case 'tool/error':
       return validStep(value) && validToolCall(value.call) && typeof value.error === 'string'
         && (value.code === undefined || typeof value.code === 'string')
-    case 'turn/end': return validTurn(value) && typeof value.output === 'string' && (value.truncated === undefined || value.truncated === true)
+    case 'turn/end': return validTurn(value) && typeof value.output === 'string' && (value.truncated === undefined || value.truncated === true) && (value.answerFormat === undefined || typeof value.answerFormat === 'string')
     case 'turn/error': return validTurn(value) && typeof value.error === 'string'
     default: return false
   }

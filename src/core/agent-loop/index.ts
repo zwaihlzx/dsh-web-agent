@@ -11,6 +11,7 @@ export interface AgentLoopOptions {
   maxSteps: number
   maxToolOutput: number
   onDelta?: (text: string) => void
+  answerFormat?: string
 }
 
 export const FINAL_STEP_NOTE = '本轮工具调用额度已用尽，不再提供任何工具。请只输出最终回答；不要输出工具调用、工具名或调用标记。'
@@ -20,7 +21,7 @@ export async function runAgentTurn(
   input: string,
   signal: AbortSignal,
 ): Promise<string> {
-  const { llm, tools, session, systemPrompt, maxSteps, maxToolOutput, onDelta } = options
+  const { llm, tools, session, systemPrompt, maxSteps, maxToolOutput, onDelta, answerFormat } = options
   const turnId = randomUUID()
   session.append({ type: 'turn/start', turnId, input })
   session.append({ type: 'message', message: { role: 'user', content: input } })
@@ -59,6 +60,7 @@ export async function runAgentTurn(
       if (!toolCalls?.length) {
         const raw = reply.content ?? ''
         let answer = stripToolMarkup(raw)
+        let truncated = reply.finishReason === 'length'
         // One extra no-tool call can recover a gateway that answered with markup instead of text.
         // It only runs when the step budget still has room; the last step falls back to a placeholder.
         if (!answer && !signal.aborted && step < maxSteps && reply.finishReason !== 'length') {
@@ -74,12 +76,17 @@ export async function runAgentTurn(
             onDelta: emit,
           })
           answer = stripToolMarkup(retry.content ?? '')
+          truncated = retry.finishReason === 'length'
         }
         const flushed = filter?.flush()
         if (flushed) onDelta?.(flushed)
         const finalAnswer = answer || (raw.trim() ? '(模型只返回了工具调用，未给出最终回答)' : '(模型未返回文本)')
         session.append({ type: 'step/end', turnId, step })
-        session.append({ type: 'turn/end', turnId, output: finalAnswer, ...(reply.finishReason === 'length' ? { truncated: true as const } : {}) })
+        session.append({
+          type: 'turn/end', turnId, output: finalAnswer,
+          ...(truncated ? { truncated: true as const } : {}),
+          ...(answerFormat ? { answerFormat } : {}),
+        })
         return finalAnswer
       }
 

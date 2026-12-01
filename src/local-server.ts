@@ -9,7 +9,7 @@ import { appendSessionEvent, createSessionRecord, deleteSessionRecord, loadSessi
 import { loadCliConfig, TerminalSession } from './cli.ts'
 import { accountVersion, authenticateAccount, browserSessions, registerAccount, RegistrationError } from './local-accounts.ts'
 import { crawlReportMarkdown, crawlSummary, crawlView } from './local-crawl-view.ts'
-import { sessionSummary, sessionView, turnReadCount } from './local-session-view.ts'
+import { formatAnswerEvidence, quotedAnswerFormat, sessionSummary, sessionView, turnReadCount } from './local-session-view.ts'
 import { resolveCitation, type AnswerCitation } from './ui/answer.js'
 import { crawlPlugin } from './web/crawl/plugin.ts'
 import { CrawlRunner } from './web/crawl/runner.ts'
@@ -90,6 +90,7 @@ function exportMarkdown(view: SessionView): string {
     else {
       const heading = `## 研究助手${message.truncated === true ? '(回答被截断)' : ''}`
       lines.push(heading, '', citationMarkdown(message.content, message.citations ?? []), '')
+      if (message.evidence?.length) lines.push(formatAnswerEvidence(message.evidence), '')
     }
   }
   const read = view.sources.filter((source: { status: string }) => source.status === 'read')
@@ -298,7 +299,9 @@ export function createLocalServer(config: {
           throw error
         }
       } }
-      const agent = new Agent({ llm, session, plugins: [plugin, crawlPlugin({ directory: crawlDirectory, structured: true })] })
+      const agent = new Agent({
+        llm, session, answerFormat: quotedAnswerFormat, plugins: [plugin, crawlPlugin({ directory: crawlDirectory, structured: true })],
+      })
       const controller = new AbortController()
       const active = { directory, id, token, controller, stopRequested: false }
       const deadline = AbortSignal.timeout(120_000)

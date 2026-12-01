@@ -10,7 +10,7 @@ import { appendSessionEvent, createSessionRecord, loadSessionRecord, lockSession
 import type { SessionRecord } from './core/session/store.ts'
 import { collectToolTraces, type ToolTrace } from './core/session/trace.ts'
 import { loadCliConfig, terminalText, TerminalSession, withTruncationNotice } from './cli.ts'
-import { auditAnswerCitations, citationSnapshot, enforceCitationLabels, formatCitationAudit } from './local-session-view.ts'
+import { auditAnswerCitations, formatAnswerEvidence, formatCitationAudit, inspectAnswerEvidence } from './local-session-view.ts'
 import { browseToolTrace } from './trace-browser.ts'
 import { crawlPlugin } from './web/crawl/plugin.ts'
 import { crawlsDirectory } from './web/crawl/store.ts'
@@ -66,7 +66,7 @@ export async function chat(
   tracePath?: string,
   sessionRecord?: SessionRecord,
 ): Promise<void> {
-  const crawl = crawlPlugin({ directory: crawlsDirectory() })
+  const crawl = crawlPlugin({ directory: crawlsDirectory(), structured: true })
   const session = new TerminalSession(tracePath ? (event) => {
     const { payload } = event
     appendSessionEvent(tracePath, event)
@@ -144,10 +144,11 @@ export async function chat(
           maxToolOutput: 20_000,
         })
         const raw = await agent.run(question, controller.signal)
-        const citations = citationSnapshot(session.snapshot())
-        const audit = formatCitationAudit(auditAnswerCitations(raw, citations))
-        const answer = withTruncationNotice(enforceCitationLabels(raw, citations), session)
-        output.write(`助手：${terminalText(answer)}\n`)
+        const result = inspectAnswerEvidence(raw, session.snapshot())
+        const audit = formatCitationAudit(auditAnswerCitations(raw, result.citations))
+        const answer = withTruncationNotice(result.answer, session)
+        const display = [answer, formatAnswerEvidence(result.evidence)].filter(Boolean).join('\n\n')
+        output.write(`助手：${terminalText(display)}\n`)
         if (audit) output.write(terminalText(`${audit}\n`))
       } catch (error) {
         const reason = controller.signal.aborted ? controller.signal.reason : error

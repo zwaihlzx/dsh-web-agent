@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 汇总 evals/run.mjs 的结果；可选合并人工判定。
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { completionStatus } from './status.mjs'
@@ -30,6 +30,11 @@ for (let i = 0; i < args.length; i++) {
 
 const rows = JSON.parse(readFileSync(file, 'utf8'))
 if (!Array.isArray(rows) || !rows.length) throw new Error(`${file} 中没有结果`)
+const metadataFile = `${file}.meta.json`
+if (existsSync(metadataFile)) {
+  const metadata = JSON.parse(readFileSync(metadataFile, 'utf8'))
+  console.log(`运行：${metadata.model} · ${metadata.commit?.slice(0, 12) ?? '无提交信息'}${metadata.trackedChanges ? '（有未提交改动）' : ''} · ${metadata.questionSet?.name ?? '未知题集'}`)
+}
 const linkRe = /\[[^\]]+\]\((https?:\/\/[^)\s]+)\)/g
 
 function linksOf(answer) {
@@ -135,7 +140,18 @@ if (summary.audited) {
     for (const item of problems) console.log(`  第 ${item.id} 题 [${auditLabels[item.status] ?? item.status}] ${item.label} ${item.url}`)
   }
 }
-console.log(`中位耗时：${(median(rows.map(row => row.ms ?? 0)) / 1000).toFixed(1)}s`)
+const durations = rows.map(row => row.ms ?? 0).sort((left, right) => left - right)
+const seconds = ms => `${(ms / 1000).toFixed(1)}s`
+console.log(`中位耗时：${seconds(median(durations))}；P90：${seconds(durations[Math.ceil(durations.length * 0.9) - 1])}`)
+const timed = rows.filter(row => row.timing)
+if (timed.length) {
+  console.log(`分段中位耗时（${timed.length} 题）：模型 ${seconds(median(timed.map(row => row.timing.modelMs)))}；搜索 ${seconds(median(timed.map(row => row.timing.searchMs)))}；读取 ${seconds(median(timed.map(row => row.timing.readMs)))}`)
+}
+const checked = rows.flatMap(row => row.quoteChecks ?? [])
+if (checked.length) {
+  const countQuotes = status => checked.filter(item => item.status === status).length
+  console.log(`原文定位：匹配 ${countQuotes('matched')}；缺少引文 ${countQuotes('missing')}；找不到引文 ${countQuotes('not_found')}`)
+}
 
 if (scorecardFile) {
   const scorecard = JSON.parse(readFileSync(scorecardFile, 'utf8'))

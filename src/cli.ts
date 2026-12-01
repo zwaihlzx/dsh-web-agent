@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
 import { Agent, OpenAICompatibleLlm, Session } from './core/index.ts'
 import type { SessionEvent, SessionEventPayload } from './core/types.ts'
-import { auditAnswerCitations, citationSnapshot, enforceCitationLabels, formatCitationAudit } from './local-session-view.ts'
+import { auditAnswerCitations, formatAnswerEvidence, formatCitationAudit, inspectAnswerEvidence } from './local-session-view.ts'
 import { webPlugin } from './web/plugin.ts'
 
 export function terminalText(text: string): string {
@@ -90,10 +90,10 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     })
     try {
       const raw = await agent.run(question, controller.signal)
-      const citations = citationSnapshot(agent.session.snapshot())
-      const audit = auditAnswerCitations(raw, citations)
-      const answer = withTruncationNotice(enforceCitationLabels(raw, citations), agent.session)
-      console.log(terminalText(answer))
+      const result = inspectAnswerEvidence(raw, agent.session.snapshot())
+      const audit = auditAnswerCitations(raw, result.citations)
+      const answer = withTruncationNotice(result.answer, agent.session)
+      console.log(terminalText([answer, formatAnswerEvidence(result.evidence)].filter(Boolean).join('\n\n')))
       if (audit.length) console.error(terminalText(formatCitationAudit(audit)))
     } finally {
       agent.dispose()

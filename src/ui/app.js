@@ -190,6 +190,23 @@ function renderMessages() {
     const body = message.role === 'assistant' ? element('div', 'message-content answer') : element('p', 'message-content', message.content)
     if (message.role === 'assistant') renderAnswer(body, message.content, message.citations, { truncated: message.truncated === true })
     article.append(meta, body)
+    if (message.evidence?.length) {
+      const evidence = element('details', 'answer-evidence')
+      evidence.append(element('summary', '', `原文证据（${message.evidence.length}）`))
+      for (const item of message.evidence) {
+        const quote = element('blockquote', '', item.quote)
+        const url = safeHttpUrl(item.url)
+        if (url) {
+          const source = element('a', 'answer-citation', item.label)
+          source.href = url
+          source.target = '_blank'
+          source.rel = 'noopener noreferrer'
+          quote.append(element('br'), source)
+        }
+        evidence.append(quote)
+      }
+      article.append(evidence)
+    }
     elements.messages.append(article)
   }
   const lastAnswer = elements.messages.querySelector('.message.assistant:last-child')

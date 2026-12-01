@@ -29,7 +29,7 @@ test('网页账号可停止和继续抓取、下载结果、查询来源，其�
         return { toolCalls: [{ id: 'read-crawl', name: 'crawl_query', arguments: { task_id: taskId } }] }
       }
       assert.equal(JSON.parse(messages.at(-1)!.content).sources[0].url, article)
-      return { content: `见[抓取详情](${article})` }
+      return { content: `见[抓取详情](${article})〔原文：可核对的正文。〕` }
     } },
     webOptions: { apiKey: 'fixture', async readPage(url, signal) {
       if (url === robots) return { url, status: 404, contentType: '', text: '' }

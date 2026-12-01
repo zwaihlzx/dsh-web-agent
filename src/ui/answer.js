@@ -1,3 +1,26 @@
+export const snippetMarker = '仅据搜索摘要'
+const snippetMarkerPattern = /[（(]\s*仅据搜索摘要\s*[）)]/
+const snippetLabelSuffix = new RegExp(`(?:[ \\t]*${snippetMarkerPattern.source})+[ \\t]*$`)
+const snippetSuffix = new RegExp(`^(?:[ \\t]*${snippetMarkerPattern.source})+`)
+export const bareCitationUrl = new RegExp(`https?://(?:(?!${snippetMarkerPattern.source})[^\\s<>\`，。；！、）】])+`)
+
+export function snippetMarkerLengthAt(text, end) {
+  return snippetSuffix.exec(text.slice(end))?.[0].length ?? 0
+}
+
+export function splitBareCitation(value) {
+  let extraClosing = (value.match(/\)/g)?.length ?? 0) - (value.match(/\(/g)?.length ?? 0)
+  let end = value.length
+  while (end > 0 && /[).,;!?]/.test(value[end - 1])) {
+    if (value[end - 1] === ')') {
+      if (extraClosing <= 0) break
+      extraClosing--
+    }
+    end--
+  }
+  return [value.slice(0, end), value.slice(end)]
+}
+
 export function safeHttpUrl(value) {
   try {
     const url = new URL(value)
@@ -17,7 +40,7 @@ export function resolveCitation(value, label, citations) {
   url.hash = ''
   const source = citations.find(citation => citation.url === url.href || citation.aliases?.includes(url.href))
   const page = requestedPage ? Number(requestedPage) : labelledPages[0]
-  const title = label || url.hostname.replace(/^www\./, '') + (page ? ` · 第 ${page} 页` : '')
+  const title = label?.replace(snippetLabelSuffix, '') || url.hostname.replace(/^www\./, '') + (page ? ` · 第 ${page} 页` : '')
   if (!source) return { label: title, note: '出处未核实' }
   if ((citesPage && !requestedPage) || (page && !source.pages?.includes(page)) ||
     (requestedPage && labelledPages.length > 0 && labelledPages[0] !== page) ||
@@ -45,24 +68,26 @@ function node(tag, text) {
   return item
 }
 
+const inlineTokens = new RegExp([
+  /`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^\s<>]+)>/.source,
+  `(${bareCitationUrl.source})`,
+  /\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/.source,
+].join('|'), 'g')
+
 function inline(parent, text, citations) {
-  const tokens = /`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<((?:https?):\/\/[^\s<>]+)>|(https?:\/\/[^\s<>`，。；！、）】]+)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g
   let offset = 0
-  for (const match of text.matchAll(tokens)) {
+  for (const match of text.matchAll(inlineTokens)) {
     const [token, code, label, link, bracketed, bare, bold, italic] = match
     parent.append(text.slice(offset, match.index))
     offset = match.index + token.length
     if (code) parent.append(node('code', code))
     else if (bold || italic) inline(parent.appendChild(node(bold ? 'strong' : 'em')), bold || italic, citations)
     else {
-      const end = bare?.match(/[).,;!?]+$/)?.[0] ?? ''
-      const value = link ?? bracketed ?? bare.slice(0, bare.length - end.length)
+      const [value, tail] = bare ? splitBareCitation(bare) : [link ?? bracketed, '']
       const citation = resolveCitation(value, label, citations)
-      const note = citation.note === '仅摘要' ? '仅据搜索摘要' : citation.note
-      // Enforced answers already carry the marker right after the link; don't print it twice.
-      const marked = note === '仅据搜索摘要' &&
-        /^[ \t]*[（(]\s*仅据搜索摘要\s*[）)]/.test(text.slice(match.index + token.length))
-      const item = node(citation.href ? 'a' : 'span', note && !marked ? `${citation.label}（${note}）` : citation.label)
+      const note = citation.note === '仅摘要' ? snippetMarker : citation.note
+      offset += snippetMarkerLengthAt(text, offset)
+      const item = node(citation.href ? 'a' : 'span', note ? `${citation.label}（${note}）` : citation.label)
       item.className = citation.href ? 'answer-citation' : 'answer-unverified'
       item.title = value
       if (citation.href) {
@@ -70,7 +95,7 @@ function inline(parent, text, citations) {
         item.target = '_blank'
         item.rel = 'noopener noreferrer'
       }
-      parent.append(item, end)
+      parent.append(item, tail)
     }
   }
   parent.append(text.slice(offset))

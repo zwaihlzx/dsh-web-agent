@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // 真实联网评测：调用付费模型与搜索 API。默认不属于 CI。
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { completionStatus } from './status.mjs'
 
@@ -10,8 +12,9 @@ const repo = resolve(here, '..')
 const src = pathToFileURL(join(repo, 'src')).href
 const { Agent, OpenAICompatibleLlm } = await import(`${src}/core/index.ts`)
 const { TerminalSession } = await import(`${src}/cli.ts`)
-const { auditAnswerCitations, citationSnapshot, enforceCitationLabels, formatCitationAudit } = await import(`${src}/local-session-view.ts`)
+const { auditAnswerCitations, formatCitationAudit, inspectAnswerEvidence } = await import(`${src}/local-session-view.ts`)
 const { webPlugin } = await import(`${src}/web/plugin.ts`)
+const { webLimits } = await import(`${src}/web/tools.ts`)
 const { crawlPlugin } = await import(`${src}/web/crawl/plugin.ts`)
 
 const defaults = {
@@ -81,7 +84,8 @@ if (!apiKey || !model || !tavilyKey) {
   throw new Error('缺少 DEEPSEEK_API_KEY、DEEPSEEK_MODEL 或 TAVILY_API_KEY；请按 .env.example 配置后重试')
 }
 
-const rawQuestions = JSON.parse(readFileSync(options.file, 'utf8'))
+const questionFile = readFileSync(options.file)
+const rawQuestions = JSON.parse(questionFile.toString('utf8'))
 if (!Array.isArray(rawQuestions) || !rawQuestions.length) throw new Error(`${options.file} 中没有问题`)
 const questions = rawQuestions.map((item, index) => {
   const question = typeof item === 'string' ? item : item?.question
@@ -98,6 +102,33 @@ if (options.limit) selected = selected.slice(0, options.limit)
 
 mkdirSync(dirname(options.out), { recursive: true })
 mkdirSync(options.crawlDir, { recursive: true })
+
+function git(args) {
+  try { return execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() }
+  catch { return null }
+}
+
+const modelBaseUrl = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1'
+const modelTimeoutMs = 30_000
+const modelClient = new OpenAICompatibleLlm({ apiKey, model, baseUrl: modelBaseUrl, timeoutMs: modelTimeoutMs })
+const trackedChanges = git(['status', '--porcelain', '--untracked-files=no'])
+const metadata = {
+  startedAt: new Date().toISOString(),
+  commit: git(['rev-parse', 'HEAD']),
+  trackedChanges: trackedChanges === null ? null : trackedChanges !== '',
+  model,
+  modelOrigin: new URL(modelBaseUrl).origin,
+  searchProvider: 'tavily',
+  questionSet: { name: basename(options.file), sha256: createHash('sha256').update(questionFile).digest('hex'), ids: selected.map(item => item.id) },
+  budget: { steps: options.maxSteps, search: webLimits.search, read: webLimits.read, taskTimeoutMs: options.timeoutMs, modelTimeoutMs },
+  flags: {
+    DSH_DOH_FALLBACK: process.env.DSH_DOH_FALLBACK === '1',
+    DSH_FAKE_IP_RANGE: process.env.DSH_FAKE_IP_RANGE === '1',
+    DSH_PDFTOTEXT: Boolean(process.env.DSH_PDFTOTEXT),
+  },
+}
+const metadataPath = `${options.out}.meta.json`
+writeFileSync(metadataPath, JSON.stringify(metadata, null, 2) + '\n')
 
 function textOf(output) {
   try {
@@ -137,15 +168,24 @@ for (const [index, { id, question }] of selected.entries()) {
   const fetches = []
   let steps = 0
   let truncated = false
-  const started = Date.now()
+  const started = performance.now()
+  const startedAt = new Date().toISOString()
+  const timing = { modelMs: 0, searchMs: 0, readMs: 0 }
+  let toolStarted
   const session = new TerminalSession(event => {
     const { payload } = event
     if (payload.type === 'step/start') steps = payload.step
     if (payload.type === 'turn/end') truncated = payload.truncated === true
     if (payload.type === 'tool/start') {
+      toolStarted = performance.now()
       const { call } = payload
       if (call.name === 'web_search') searches.push({ query: call.arguments?.query, candidates: null, error: null })
       if (call.name === 'web_fetch') fetches.push({ url: call.arguments?.url, ok: null })
+    }
+    if ((payload.type === 'tool/end' || payload.type === 'tool/error') && toolStarted !== undefined) {
+      const bucket = payload.call.name === 'web_search' ? 'searchMs' : payload.call.name === 'web_fetch' ? 'readMs' : null
+      if (bucket) timing[bucket] += performance.now() - toolStarted
+      toolStarted = undefined
     }
     if (payload.type === 'tool/end') {
       const { call, output } = payload
@@ -171,12 +211,13 @@ for (const [index, { id, question }] of selected.entries()) {
     }
   })
   const agent = new Agent({
-    llm: new OpenAICompatibleLlm({
-      apiKey,
-      model,
-      baseUrl: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1',
-      timeoutMs: 30_000,
-    }),
+    llm: {
+      async complete(input) {
+        const before = performance.now()
+        try { return await modelClient.complete(input) }
+        finally { timing.modelMs += performance.now() - before }
+      },
+    },
     plugins: [
       webPlugin({ apiKey: tavilyKey }),
       crawlPlugin({ directory: options.crawlDir, structured: true }),
@@ -197,16 +238,19 @@ for (const [index, { id, question }] of selected.entries()) {
     clearTimeout(timer)
     agent.dispose()
   }
-  const citations = citationSnapshot(session.snapshot())
-  const citationAudit = auditAnswerCitations(answer, citations)
+  const rawAnswer = answer
+  const inspected = inspectAnswerEvidence(answer, session.snapshot())
+  const citationAudit = auditAnswerCitations(answer, inspected.citations)
   const citationDowngrades = citationAudit.filter(item => item.status !== 'read' && item.status !== 'snippet')
-  answer = enforceCitationLabels(answer, citations)
-  const citationAuditFinal = auditAnswerCitations(answer, citations)
+  answer = inspected.answer
+  const citationAuditFinal = auditAnswerCitations(answer, inspected.citations)
   for (const item of fetches) item.reason = fetchReason(item)
   const completion = completionStatus({ answer, error, truncated })
   const entry = {
-    id, question, startedAt: new Date(started).toISOString(), ms: Date.now() - started, steps,
-    searches, fetches, answer, error, citationAudit, citationAuditFinal, citationDowngrades, ...completion,
+    id, question, startedAt, ms: Math.round(performance.now() - started), steps,
+    timing: Object.fromEntries(Object.entries(timing).map(([key, value]) => [key, Math.round(value)])),
+    searches, fetches, answer, rawAnswer, error, citationAudit, citationAuditFinal, citationDowngrades,
+    evidence: inspected.evidence, quoteChecks: inspected.quoteChecks, ...completion,
   }
   results.push(entry)
   writeFileSync(options.out, JSON.stringify(results, null, 2) + '\n')
@@ -235,4 +279,5 @@ for (const item of results) {
 const reasonText = Object.entries(invalidReasons).map(([reason, count]) => `${reason} ${count}`).join('，')
 if (reasonText) console.log(`无效原因：${reasonText}`)
 console.log(`结果：${options.out}`)
+console.log(`运行元数据：${metadataPath}`)
 console.log(`汇总：npm run eval:summarize -- "${options.out}"`)

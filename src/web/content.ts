@@ -111,13 +111,14 @@ export function pageJson(source: { url: string; requestedUrl?: string; title: st
   { text: string; links?: readonly PageLink[] } | { pages: readonly PdfPage[] }
 )): string {
   const { url, requestedUrl, title } = source
-  const pageStarts: { page: number; offset: number }[] = []
+  const pageRanges: { page: number; start: number; end: number }[] = []
   let fullText = ''
   if ('pages' in source) {
     for (const { page, text } of source.pages) {
       fullText += `${fullText ? '\n\n' : ''}[PDF 第 ${page} 页]\n`
-      pageStarts.push({ page, offset: fullText.length })
+      const start = fullText.length
       fullText += text
+      pageRanges.push({ page, start, end: fullText.length })
     }
   } else {
     fullText = source.text
@@ -126,7 +127,12 @@ export function pageJson(source: { url: string; requestedUrl?: string; title: st
   const serialize = (text: string, links: typeof linkList) => JSON.stringify({
     url, requestedUrl, title, text,
     ...(links?.length ? { links } : {}),
-    ...('pages' in source ? { pdf: true, pages: pageStarts.filter(({ offset }) => offset < text.length).map(({ page }) => page) } : {}),
+    ...('pages' in source ? {
+      pdf: true,
+      pages: pageRanges.filter(({ start }) => start < text.length).map(({ page }) => page),
+      pageRanges: pageRanges.filter(({ start }) => start < text.length)
+        .map(({ page, start, end }) => ({ page, start, end: Math.min(text.length, end) })),
+    } : {}),
     truncated: text.length < fullText.length,
     ...(links !== linkList ? { linksTruncated: true } : {}),
   })

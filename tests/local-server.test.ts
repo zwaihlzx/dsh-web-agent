@@ -453,7 +453,7 @@ test('追问不调用工具时，只能引用本会话此前读到的正文；�
       { id: 'failed', name: 'web_fetch', arguments: { url: missingUrl } },
     ] }
     if (last.content === '再读一份') return { toolCalls: [{ id: 'later', name: 'web_fetch', arguments: { url: later } }] }
-    return { content: `沿用 [指南](${requested}) 与 [PDF](${final}#page=2)` }
+    return { content: `沿用 [指南](${requested})〔原文：证据正文〕 与 [PDF](${final}#page=2)〔原文：证据正文〕` }
   } }, {
     apiKey: 'fixture',
     searchFetch: async () => {
@@ -484,6 +484,12 @@ test('追问不调用工具时，只能引用本会话此前读到的正文；�
     assert.equal(network.length, networkBefore)
     assert.equal(searches, 1)
     assert.equal(followUp.tools.length, 3)
+    assert.deepEqual(followUp.messages.at(-1).evidence, [
+      { label: '指南', url: `${final}#page=2`, quote: '证据正文' },
+    ])
+    const markdown = await (await server.get(`${sessionsPath}/${id}/export`)).text()
+    assert.match(markdown, /### 原文证据/)
+    assert.match(markdown, /> 证据正文/)
     assert.deepEqual(followUp.usage, { search: { used: 0, limit: 4 }, read: { used: 0, limit: 5, succeeded: 0 } })
     assert.deepEqual(followUp.messages.at(-1).citations, [
       { url: final, status: 'read', pages: [2], aliases: [requested], earlier: true },

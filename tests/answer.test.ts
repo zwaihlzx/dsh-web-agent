@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Session } from '../src/core/index.ts'
-import { auditAnswerCitations, citationSnapshot, enforceCitationLabels, formatCitationAudit, sessionView } from '../src/local-session-view.ts'
+import { auditAnswerCitations, citationSnapshot, enforceCitationLabels, formatCitationAudit, inspectAnswerEvidence, quotedAnswerFormat, sessionView } from '../src/local-session-view.ts'
 import { resolveCitation, splitTruncatedTail } from '../src/ui/answer.js'
+import { pageJson } from '../src/web/content.ts'
 
 test('旧 PDF 记录保留回答和原文链接，缺少页码数据时标为未核实', async () => {
   const url = 'https://example.org/guide.pdf'
@@ -179,6 +180,62 @@ test('摘要标识只覆盖紧邻的引用，不被同段其他引用借用', ()
   ])
 })
 
+test('裸链接的摘要标识只写一次，并保留 URL 自身的括号', () => {
+  const url = 'https://example.org/wiki/Guide_(example)'
+  const citations = [{ url, status: 'snippet' as const }]
+  const expected = `查阅 ${url}（仅据搜索摘要）。`
+  assert.equal(enforceCitationLabels(`查阅 ${url}。`, citations), expected)
+  assert.equal(enforceCitationLabels(expected, citations), expected)
+  assert.equal(enforceCitationLabels(`查阅 ${url}(仅据搜索摘要)。`, citations), expected)
+  assert.deepEqual(auditAnswerCitations(expected, citations), [
+    { label: 'example.org', url, status: 'snippet' },
+  ])
+  const parenthetical = `参见 (${url})。`
+  assert.equal(enforceCitationLabels(parenthetical, citations), `参见 (${url}（仅据搜索摘要）)。`)
+})
+
+test('引用标签和链接后的重复摘要标识会合并', () => {
+  const url = 'https://example.org/snippet'
+  const citations = [{ url, status: 'snippet' as const }]
+  const answer = `[来源（仅据搜索摘要）](${url})（仅据搜索摘要）(仅据搜索摘要)。`
+  const expected = `[来源](${url})（仅据搜索摘要）。`
+  assert.equal(enforceCitationLabels(answer, citations), expected)
+  assert.equal(enforceCitationLabels(expected, citations), expected)
+})
+
+test('标题和空白摘要只用于发现来源，正文读取失败时不算摘要证据', () => {
+  const empty = 'https://example.org/empty'
+  const whitespace = 'https://example.org/whitespace'
+  const summary = 'https://example.org/summary'
+  const titleOnly = 'https://example.org/title'
+  const session = new Session()
+  const turnId = 'turn-1'
+  const search = { id: 'search', name: 'web_search', arguments: { query: '指南' } }
+  session.append({ type: 'turn/start', turnId, input: '找指南' })
+  session.append({ type: 'tool/start', turnId, step: 1, call: search })
+  session.append({
+    type: 'tool/end', turnId, step: 1, call: search,
+    output: JSON.stringify({ results: [
+      { url: empty, title: '有标题', snippet: '' },
+      { url: whitespace, title: '有标题', snippet: '  \n ' },
+      { url: titleOnly, title: '只有标题' },
+      { url: summary, title: '有标题', snippet: ' 有摘要正文。 ' },
+    ] }),
+  })
+  for (const [index, url] of [empty, whitespace, summary].entries()) {
+    const step = index + 2
+    const call = { id: `fetch-${step}`, name: 'web_fetch', arguments: { url } }
+    session.append({ type: 'tool/start', turnId, step, call })
+    session.append({ type: 'tool/error', turnId, step, call, code: 'site_blocked', error: '读取失败' })
+  }
+
+  const citations = citationSnapshot(session.snapshot())
+  const output = `[空](${empty})（仅据搜索摘要）。[空白](${whitespace})。[标题](${titleOnly})。[有摘要](${summary})。`
+  assert.equal(enforceCitationLabels(output, citations), '空（读取失败）。空白（读取失败）。标题（出处未核实）。有摘要（仅据搜索摘要）。')
+  assert.deepEqual(auditAnswerCitations(output, citations).map(item => item.status), ['error', 'error', 'unknown', 'error'])
+  assert.equal(auditAnswerCitations(`[有摘要](${summary})（仅据搜索摘要）`, citations)[0].status, 'snippet')
+})
+
 test('引用快照只取最后一轮，跳转别名绑定实际读取地址并保留此前已读', () => {
   const requested = 'https://example.org/old'
   const final = 'https://example.org/new'
@@ -212,4 +269,40 @@ test('引用快照只取最后一轮，跳转别名绑定实际读取地址并�
     { label: '新资料', url: requested, status: 'read' },
     { label: '旧资料', url: earlier, status: 'read' },
   ])
+})
+
+test('第 6 题证据区只展示已读原文，无法定位的传播平台不获引用', async () => {
+  const url = 'https://example.org/verified-interview'
+  const turnId = 'source-quotes'
+  const quote = '发到个人生活圈的微信群中'
+  const session = new Session()
+  const call = { id: 'interview', name: 'web_fetch', arguments: { url } }
+  session.append({ type: 'turn/start', turnId, input: '最早是哪里传起来的？' })
+  session.append({ type: 'tool/start', turnId, step: 1, call })
+  session.append({ type: 'tool/end', turnId, step: 1, call,
+    output: JSON.stringify({ url, title: '采访', text: `当事人说，${quote}。` }) })
+  const output = `先在微信群分享，也有人提到朋友圈 [采访](${url})〔原文：${quote}〕。后来朋友圈、微博、小咖秀传播 [传播](${url})〔原文：朋友圈、微博、小咖秀〕。另一个引用 [转述](${url})。`
+  session.append({ type: 'turn/end', turnId, output, answerFormat: quotedAnswerFormat })
+  const result = inspectAnswerEvidence(output, session.snapshot())
+  assert.deepEqual(result.quoteChecks.map(item => item.status), ['matched', 'not_found', 'missing'])
+  assert.equal(result.answer, `先在微信群分享，也有人提到朋友圈 [采访](${url})。后来朋友圈、微博、小咖秀传播 传播（引文未核实）。另一个引用 转述（引文未核实）。`)
+  assert.deepEqual(result.evidence, [{ label: '采访', url, quote }])
+  const view = await sessionView({ id: session.id, path: '', events: [...session.snapshot()] })
+  assert.equal(view.messages.at(-1)?.content, result.answer)
+  assert.deepEqual(view.messages.at(-1)?.evidence, result.evidence)
+})
+
+test('PDF 引文只能在实际引用的页内匹配，省略页码时按原文定位页码', () => {
+  const url = 'https://example.org/guide.pdf'
+  const turnId = 'pdf'
+  const session = new Session()
+  const call = { id: 'pdf', name: 'web_fetch', arguments: { url } }
+  session.append({ type: 'turn/start', turnId, input: '指南' })
+  session.append({ type: 'tool/start', turnId, step: 1, call })
+  session.append({ type: 'tool/end', turnId, step: 1, call,
+    output: pageJson({ url, title: 'PDF', pages: [{ page: 1, text: '第一份证据' }, { page: 2, text: '第二份证据' }] }) })
+  const answer = `[错页](${url}#page=2)〔原文：第一份证据〕和[匹配](${url})〔原文：第二份证据〕`
+  const result = inspectAnswerEvidence(answer, session.snapshot())
+  assert.equal(result.answer, `错页（引文未核实）和[匹配](${url}#page=2)`)
+  assert.deepEqual(result.evidence, [{ label: '匹配', url: `${url}#page=2`, quote: '第二份证据' }])
 })

@@ -161,10 +161,11 @@ test('命令行聊天可按任务 ID 读取已保存的正文和来源', { timeo
         }] } }] })
       }
       assert.equal(last.role, 'tool')
-      assert.match(last.content, /文章一/)
-      assert.match(last.content, /正文：正文/)
-      assert(last.content.includes('https://example.com/news/1'))
-      return Response.json({ choices: [{ message: { content: '已读文章一，来源 https://example.com/news/1' } }] })
+      const source = JSON.parse(last.content).sources[0]
+      assert.equal(source.title, '文章一')
+      assert.match(source.text, /^正文/)
+      assert.equal(source.url, 'https://example.com/news/1')
+      return Response.json({ choices: [{ message: { content: '已读文章一 [文章一](https://example.com/news/1)〔原文：正文正文〕' } }] })
     }
   `
   const cli = fileURLToPath(new URL('../src/chat.ts', import.meta.url))
@@ -177,5 +178,7 @@ test('命令行聊天可按任务 ID 读取已保存的正文和来源', { timeo
     encoding: 'utf8',
     timeout: 4000,
   })
-  assert.match(output, /助手：已读文章一，来源 https:\/\/example\.com\/news\/1/)
+  assert.match(output, /助手：已读文章一 \[文章一\]\(https:\/\/example\.com\/news\/1\)/)
+  assert.match(output, /### 原文证据/)
+  assert.match(output, /> 正文正文/)
 })

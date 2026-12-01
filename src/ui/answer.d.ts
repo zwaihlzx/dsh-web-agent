@@ -13,6 +13,11 @@ export interface ResolvedCitation {
   note?: string
 }
 
+export const snippetMarker: string
+export const bareCitationUrl: RegExp
+export function snippetMarkerLengthAt(text: string, end: number): number
+export function splitBareCitation(value: string): [value: string, tail: string]
+
 export function resolveCitation(
   value: string,
   label: string | undefined,

@@ -26,6 +26,7 @@ let acting = false
 let stream = null
 let streamId = ''
 let pollTimer = null
+let unfetchedDetails = null
 
 // Running tasks stream their progress; everything else falls back to a slow poll.
 function followTask(id, running) {
@@ -111,14 +112,62 @@ function fetchedDetails(record, open) {
   return details
 }
 
+function createUnfetchedDetails() {
+  const block = element('details')
+  block.dataset.unfetched = ''
+  const summary = element('summary')
+  const body = element('div')
+  const rows = element('div')
+  const more = element('button', '显示更多')
+  more.className = 'new-session-button'
+  more.type = 'button'
+  body.append(rows, more)
+  block.append(summary)
+  let records = []
+
+  function appendBatch() {
+    const offset = rows.childElementCount
+    const batch = records.slice(offset, offset + 50).map(record => {
+      const row = element('div')
+      row.className = 'crawl-unfetched-item'
+      row.append(element('span', `${unfinishedLabel(record)} · `), link(record.url, record.url))
+      row.append(element('p', reasons[record.reason] ?? record.reason ?? record.error ?? record.code ?? '未知原因'))
+      return row
+    })
+    rows.append(...batch)
+    more.hidden = rows.childElementCount >= records.length
+    return batch[0]
+  }
+
+  more.addEventListener('click', () => appendBatch()?.querySelector('a')?.focus())
+  block.addEventListener('toggle', () => {
+    if (!block.open) {
+      body.remove()
+      return
+    }
+    if (!rows.childElementCount) appendBatch()
+    block.append(body)
+  })
+
+  return {
+    block,
+    update(nextRecords) {
+      // Page results are append-only. Keep already rendered rows when the task refreshes.
+      records = nextRecords
+      summary.textContent = `未抓取的页面（${records.length}）`
+      more.hidden = rows.childElementCount >= records.length
+    },
+  }
+}
+
 function renderPages(records) {
   // Expanded state survives a refresh of the same task only; switching tasks starts collapsed.
   const sameTask = pages.dataset.task === selected
   const expanded = sameTask
     ? new Set([...pages.querySelectorAll('details[data-url][open]')].map(item => item.dataset.url))
     : new Set()
-  const unfetchedOpen = sameTask && pages.querySelector('details[data-unfetched][open]') !== null
   const { fetched, unfinished } = partitionCrawlPages(records)
+  if (!sameTask || !unfinished.length) unfetchedDetails = null
   const entries = []
   if (!fetched.length) {
     const empty = element('p', '本次没有成功抓取的页面')
@@ -127,18 +176,9 @@ function renderPages(records) {
   }
   for (const record of fetched) entries.push(fetchedDetails(record, expanded.has(record.url)))
   if (unfinished.length) {
-    const block = element('details')
-    block.dataset.unfetched = ''
-    block.open = unfetchedOpen
-    block.append(element('summary', `未抓取的页面（${unfinished.length}）`))
-    for (const record of unfinished) {
-      const row = element('div')
-      row.className = 'crawl-unfetched-item'
-      row.append(element('span', `${unfinishedLabel(record)} · `), link(record.url, record.url))
-      row.append(element('p', reasons[record.reason] ?? record.reason ?? record.error ?? record.code ?? '未知原因'))
-      block.append(row)
-    }
-    entries.push(block)
+    unfetchedDetails ??= createUnfetchedDetails()
+    unfetchedDetails.update(unfinished)
+    entries.push(unfetchedDetails.block)
   }
   pages.dataset.task = selected
   pages.replaceChildren(...entries)
@@ -174,6 +214,7 @@ async function refresh() {
       status.textContent = '暂无抓取任务'
       pages.replaceChildren()
       delete pages.dataset.task
+      unfetchedDetails = null
       signature = ''
       return
     }

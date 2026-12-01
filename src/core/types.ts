@@ -59,7 +59,7 @@ export type SessionEventPayload =
   | { type: 'tool/end'; turnId: string; step: number; call: ToolCall; output: string }
   | { type: 'tool/error'; turnId: string; step: number; call: ToolCall; error: string; code?: string }
   | { type: 'step/end'; turnId: string; step: number }
-  | { type: 'turn/end'; turnId: string; output: string; truncated?: true }
+  | { type: 'turn/end'; turnId: string; output: string; truncated?: true; answerFormat?: string }
   | { type: 'turn/error'; turnId: string; error: string }
 
 export interface SessionEvent {

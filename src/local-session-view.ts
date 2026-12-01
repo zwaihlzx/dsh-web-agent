@@ -4,7 +4,15 @@ import type { SessionEvent } from './core/types.ts'
 import type { SessionRecord } from './core/session/store.ts'
 import { collectToolTraces, type ToolTrace } from './core/session/trace.ts'
 import { publicUrl } from './web/http.ts'
-import { resolveCitation, type AnswerCitation } from './ui/answer.js'
+import {
+  bareCitationUrl, resolveCitation, snippetMarker, snippetMarkerLengthAt, splitBareCitation, type AnswerCitation,
+} from './ui/answer.js'
+
+export const quotedAnswerFormat = 'source-quotes-v1'
+
+type EvidenceBlock = { text: string; page?: number }
+export type AnswerEvidence = { label: string; url: string; quote: string }
+type QuoteCheck = { url: string; status: 'matched' | 'missing' | 'not_found' }
 
 type Source = {
   id: string
@@ -85,7 +93,7 @@ export async function sessionSummary(record: SessionRecord) {
   const last = record.events.findLast(event => event.payload.type === 'turn/start' || event.payload.type === 'turn/end')?.payload
   const firstParagraph = last?.type === 'turn/end' ? last.output.trim().split(/\r?\n/).find(line => line.trim() && !/^\s*#/.test(line)) : ''
   const preview = last?.type === 'turn/end'
-    ? firstParagraph?.replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1').replace(/https?:\/\/\S+/g, '').replace(/[*`]/g, '').trim()
+    ? firstParagraph?.replace(/〔原文[：:][^〕\r\n]*(?:〕|$)/g, '').replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1').replace(/https?:\/\/\S+/g, '').replace(/[*`]/g, '').trim()
     : last?.type === 'turn/start' ? last.input : ''
   return {
     id: record.id,
@@ -139,9 +147,11 @@ function collectSources(traces: readonly ToolTrace[], aliases = confirmedRedirec
       try { result = JSON.parse(trace.output) } catch { continue }
       if (!Array.isArray(result?.results)) continue
       for (const item of result.results) {
-        if (typeof item?.url !== 'string') continue
+        if (typeof item?.url !== 'string' || typeof item.snippet !== 'string') continue
+        const excerpt = item.snippet.trim()
+        if (!excerpt) continue
         add({ url: item.url, kind: 'html', status: 'snippet',
-          title: typeof item.title === 'string' ? item.title : '', excerpt: typeof item.snippet === 'string' ? item.snippet : '' })
+          title: typeof item.title === 'string' ? item.title : '', excerpt })
       }
     }
     if (name === 'crawl_query' && trace.status === 'done' && trace.output) {
@@ -193,6 +203,7 @@ type SessionMessage = {
   role: 'user' | 'assistant'
   content: string
   citations: ReturnType<typeof citation>[]
+  evidence?: AnswerEvidence[]
   failed?: boolean
   truncated?: boolean
 }
@@ -217,16 +228,67 @@ export function turnReadCount(events: readonly SessionEvent[]): number {
 }
 
 /** Citations for the latest turn, built from recorded tool traces rather than trusting the answer text. */
-export function citationSnapshot(events: readonly SessionEvent[]): AnswerCitation[] {
+function latestCitationTraces(events: readonly SessionEvent[]) {
   const last = events.findLast(event => event.payload.type === 'turn/start')?.payload
-  if (last?.type !== 'turn/start') return []
+  if (last?.type !== 'turn/start') return { current: [], earlier: [] }
   const byTurn = Map.groupBy(collectToolTraces(events), trace => trace.turnId)
   const earlier: ToolTrace[] = []
   for (const event of events) {
     if (event.payload.type === 'turn/start' && event.payload.turnId === last.turnId) break
     if (event.payload.type === 'turn/end') earlier.push(...(byTurn.get(event.payload.turnId) ?? []))
   }
-  return turnCitations(byTurn.get(last.turnId) ?? [], earlier, true)
+  return { current: byTurn.get(last.turnId) ?? [], earlier }
+}
+
+export function citationSnapshot(events: readonly SessionEvent[]): AnswerCitation[] {
+  const { current, earlier } = latestCitationTraces(events)
+  return turnCitations(current, earlier, true)
+}
+
+function evidenceBlocks(traces: readonly ToolTrace[]) {
+  const sources = new Map<string, EvidenceBlock[]>()
+  function add(value: unknown, blocks: EvidenceBlock[]) {
+    try {
+      const url = publicUrl(value)
+      url.hash = ''
+      sources.set(url.href, [...sources.get(url.href) ?? [], ...blocks])
+    } catch { /* Ignore malformed historical tool output. */ }
+  }
+  for (const trace of traces) {
+    const fetched = fetchResult(trace)
+    if (fetched) {
+      const text = fetched.text as string
+      const blocks: EvidenceBlock[] = []
+      if (fetched.pdf !== true) blocks.push({ text })
+      else if (Array.isArray(fetched.pageRanges) && Array.isArray(fetched.pages)) {
+        for (const range of fetched.pageRanges) {
+          const { page, start, end } = range ?? {}
+          if (Number.isSafeInteger(page) && fetched.pages.includes(page) && page > 0 &&
+            Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && start < end && end <= text.length) {
+            blocks.push({ page, text: text.slice(start, end) })
+          }
+        }
+      }
+      add(fetched.url, blocks)
+    }
+    if (trace.status !== 'done' || trace.call.name !== 'crawl_query' || !trace.output) continue
+    try {
+      const result = JSON.parse(trace.output)
+      if (!Array.isArray(result?.sources)) continue
+      for (const source of result.sources) {
+        if (typeof source?.text === 'string') add(source.url, [{ text: source.text }])
+      }
+    } catch { /* Older crawl traces may contain display text only. */ }
+  }
+  return sources
+}
+
+function verifyQuote(href: string, quote: string, sources: ReadonlyMap<string, EvidenceBlock[]>): string | undefined {
+  const url = new URL(href)
+  const page = /^#page=([1-9]\d*)$/i.exec(url.hash)?.[1]
+  url.hash = ''
+  const block = sources.get(url.href)?.find(item => (!page || item.page === Number(page)) && item.text.includes(quote))
+  if (block) return block.page ? `${url.href}#page=${block.page}` : href
 }
 
 export type CitationAuditStatus = 'read' | 'snippet' | 'snippet-unlabeled' | 'error' | 'unknown' | 'page_invalid'
@@ -237,17 +299,13 @@ export interface CitationAuditEntry {
   status: CitationAuditStatus
 }
 
-const snippetMarker = '仅据搜索摘要'
+const quoteMarker = /^[ \t]*〔原文[：:]([^\r\n〕]*)(〕|(?=\r?\n|$))/
 const citationToken = new RegExp([
   '`([^`\\n]+)`',
   '(\\[)?\\[([^\\]\\n]+)\\]\\((https?://[^\\s)]+)\\)(\\])?',
   '<(https?://[^\\s<>]+)>',
-  '((?<!\\]\\()https?://[^\\s<>`，。；！、）】]+)',
+  `((?<!\\]\\()${bareCitationUrl.source})`,
 ].join('|'), 'g')
-
-function markerLengthAt(text: string, end: number): number {
-  return /^[ \t]*[（(]\s*仅据搜索摘要\s*[）)]/.exec(text.slice(end))?.[0].length ?? 0
-}
 
 function cleanPageLabel(label: string, value: string): string {
   const cleaned = label
@@ -278,14 +336,18 @@ function hasSnippetRecord(value: string, citations: readonly AnswerCitation[]): 
  */
 export function auditAnswerCitations(answer: string, citations: readonly AnswerCitation[]): CitationAuditEntry[] {
   const entries: CitationAuditEntry[] = []
+  let offset = 0
   for (const match of answer.matchAll(citationToken)) {
     const [token, code, , label, link, , bracketed, bare] = match
-    if (code) continue
-    const tail = bare?.match(/[).,;!?]+$/)?.[0] ?? ''
-    const value = link ?? bracketed ?? (bare ? bare.slice(0, bare.length - tail.length) : '')
+    if (code || match.index < offset) continue
+    const value = bare ? splitBareCitation(bare)[0] : link ?? bracketed
     if (!value) continue
     const resolved = resolveCitation(value, label, citations)
-    const marked = markerLengthAt(answer, (match.index ?? 0) + token.length) > 0
+    const end = match.index + token.length
+    const markerLength = snippetMarkerLengthAt(answer, end)
+    const marked = markerLength > 0
+    offset = end + markerLength
+    offset += quoteMarker.exec(answer.slice(offset))?.[0].length ?? 0
     const status: CitationAuditStatus = resolved.href
       ? resolved.note === '仅摘要'
         ? marked ? 'snippet' : 'snippet-unlabeled'
@@ -305,33 +367,48 @@ export function auditAnswerCitations(answer: string, citations: readonly AnswerC
  * Verified reads keep their links, snippets gain the exact marker, and failed or unknown
  * sources lose the link. Stale snippet markers are removed when a citation is downgraded.
  */
-export function enforceCitationLabels(answer: string, citations: readonly AnswerCitation[]): string {
+function rewriteCitations(answer: string, citations: readonly AnswerCitation[], quotePolicy?: {
+  sources: ReadonlyMap<string, EvidenceBlock[]>
+  required: boolean
+}) {
   let output = ''
   let offset = 0
+  const evidence: AnswerEvidence[] = []
+  const quoteChecks: QuoteCheck[] = []
   for (const match of answer.matchAll(citationToken)) {
-    const [token, code, , label, link, , bracketed, bare] = match
+    const [token, code, open, label, link, close, bracketed, bare] = match
     if (code) continue
     const index = match.index ?? 0
-    const tail = bare?.match(/[).,;!?]+$/)?.[0] ?? ''
-    const value = link ?? bracketed ?? (bare ? bare.slice(0, bare.length - tail.length) : '')
+    if (index < offset) continue
+    const [value, tail] = bare ? splitBareCitation(bare) : [link ?? bracketed, '']
     if (!value) continue
     const end = index + token.length
     const resolved = resolveCitation(value, label, citations)
-    const marker = markerLengthAt(answer, end)
     const sourceLabel = resolved.label || label || value
     output += answer.slice(offset, index)
-    if (resolved.href) {
-      if (resolved.note === '仅摘要') {
-        if (marker) output += token
-        else {
-          const body = bare ? token.slice(0, token.length - tail.length) : token
-          output += `${body}（${snippetMarker}）${tail}`
-        }
-        offset = end
-      } else {
-        output += token
-        offset = end + marker
+    offset = end + snippetMarkerLengthAt(answer, end)
+    const marker = quotePolicy ? quoteMarker.exec(answer.slice(offset)) : null
+    offset += marker?.[0].length ?? 0
+    if (resolved.href && resolved.note !== '仅摘要' && quotePolicy && (quotePolicy.required || marker)) {
+      const quote = marker?.[2] === '〕' ? marker[1].trim() : ''
+      const href = quote && link ? verifyQuote(resolved.href, quote, quotePolicy.sources) : undefined
+      quoteChecks.push({ url: resolved.href, status: href ? 'matched' : marker ? 'not_found' : 'missing' })
+      if (!href) {
+        output += `${withNote(sourceLabel, '引文未核实')}${tail}`
+        continue
       }
+      if (!evidence.some(item => item.url === href && item.quote === quote)) {
+        evidence.push({ label: sourceLabel, url: href, quote })
+      }
+      output += `[${sourceLabel}](${href})${tail}`
+      continue
+    }
+    if (resolved.href) {
+      const body = link && label !== sourceLabel
+        ? `${open ?? ''}[${sourceLabel}](${link})${close ?? ''}`
+        : bare ? value : token
+      const note = resolved.note === '仅摘要' ? `（${snippetMarker}）` : ''
+      output += `${body}${note}${tail}`
       continue
     }
     const note = resolved.note === '读取失败' && hasSnippetRecord(value, citations)
@@ -339,9 +416,31 @@ export function enforceCitationLabels(answer: string, citations: readonly Answer
       : resolved.note ?? '出处未核实'
     const base = note === '页码未核实' ? cleanPageLabel(label || sourceLabel, value) : sourceLabel
     output += `${withNote(base, note)}${tail}`
-    offset = end + marker
   }
-  return output + answer.slice(offset)
+  return { answer: output + answer.slice(offset), evidence, quoteChecks }
+}
+
+export function enforceCitationLabels(answer: string, citations: readonly AnswerCitation[]): string {
+  return rewriteCitations(answer, citations).answer
+}
+
+function inspectTurnAnswer(answer: string, current: readonly ToolTrace[], earlier: readonly ToolTrace[], required: boolean) {
+  const citations = turnCitations(current, earlier, true)
+  const quotePolicy = required || answer.includes('〔原文')
+    ? { sources: new Map([...evidenceBlocks(earlier), ...evidenceBlocks(current)]), required }
+    : undefined
+  return { ...rewriteCitations(answer, citations, quotePolicy), citations }
+}
+
+export function inspectAnswerEvidence(answer: string, events: readonly SessionEvent[]) {
+  const { current, earlier } = latestCitationTraces(events)
+  return inspectTurnAnswer(answer, current, earlier, true)
+}
+
+export function formatAnswerEvidence(evidence: readonly AnswerEvidence[]): string {
+  if (!evidence.length) return ''
+  const escape = (text: string) => text.replace(/[\\`*_[\]<>~]/g, '\\$&')
+  return ['### 原文证据', '', ...evidence.map(item => `- [${escape(item.label)}](<${item.url}>)\n  > ${escape(item.quote)}`)].join('\n')
 }
 
 const auditLabels: Record<CitationAuditStatus, string> = {  read: '已读',
@@ -376,9 +475,13 @@ export async function sessionView(record: SessionRecord) {
     }
     if (payload.type !== 'turn/end') return []
     const current = byTurn.get(payload.turnId) ?? []
-    const citations = turnCitations(current, earlier, true)
+    const { answer, citations, evidence } = inspectTurnAnswer(payload.output, current, earlier, payload.answerFormat === quotedAnswerFormat)
     earlier.push(...current)
-    return [{ ...meta, role: 'assistant', content: enforceCitationLabels(payload.output, citations), citations, ...(payload.truncated ? { truncated: true } : {}) }]
+    return [{
+      ...meta, role: 'assistant', content: answer, citations,
+      ...(evidence.length ? { evidence } : {}),
+      ...(payload.truncated ? { truncated: true } : {}),
+    }]
   })
   const tools = traces.map(({ call, status, output, error, code }, index) => ({
     id: String(index + 1), name: call.name, arguments: call.arguments,
