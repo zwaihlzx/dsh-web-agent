@@ -8,7 +8,7 @@
 
 ```bash
 npm run demo     # 离线演示 web_search → web_fetch → 回答 的完整闭环
-npm test         # 174 项测试：173 通过，Chrome 用例默认跳过；不调用付费 API
+npm test         # 运行自动化测试，真实 Chrome 用例默认跳过，无需付费 API
 npm run chat     # 命令行多轮聊天（需要 .env 密钥，见下节）
 ```
 

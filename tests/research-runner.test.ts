@@ -10,6 +10,7 @@ import { runResearch } from '../src/research/runner.ts'
 import { createLedger } from '../src/research/ledger.ts'
 import { submitClaimTool } from '../src/research/claims-tool.ts'
 import { snapshotFromRaw } from '../src/research/snapshot.ts'
+import { OpenAICompatibleLlm } from '../src/core/index.ts'
 import type { Llm } from '../src/core/index.ts'
 
 test('web_fetch 在截断前通过 onRead 回调完整正文', async () => {
@@ -185,3 +186,88 @@ test('模型出错后，账本保存失败状态和任务配置', async () => {
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('研究回答被截断且没有正文时保留快照和结论，运行标为失败', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'rr-truncated-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const url = 'https://example.com/notice'
+  const replies = [
+    { toolCalls: [{ id: 'f', name: 'web_fetch', arguments: { url } }] },
+    { toolCalls: [{ id: 'c', name: 'submit_claim', arguments: {
+      statement: '报名尚未开放', citations: [{ sourceId: 's1', location: 1, quote: '报名尚未开放。' }],
+    } }] },
+    { content: '', finishReason: 'length' },
+  ]
+  await assert.rejects(runResearch({ id: 'truncated', question: '报名', searchLimit: 0, readLimit: 1 }, {
+    root, apiKey: 'fixture',
+    llm: { async complete() { return replies.shift()! } },
+    readPage: async address => address.endsWith('/robots.txt')
+      ? { url: address, status: 404, contentType: '', text: '' }
+      : { url: address, status: 200, contentType: 'text/plain', text: '报名尚未开放。' },
+  }), /达到长度上限，未生成最终回答/)
+  const ledger = createLedger(root)
+  const [id] = await readdir(join(root, 'truncated', 'runs'))
+  const run = await ledger.loadRun('truncated', id)
+  assert.equal(run.status, 'failed')
+  assert.match(run.error!, /未生成最终回答/)
+  assert.equal((await ledger.loadSnapshots('truncated', id)).length, 1)
+  assert.equal((await ledger.loadClaims('truncated', id)).length, 1)
+  assert.equal(replies.length, 0)
+})
+
+for (const scenario of ['corrected', 'invalid-again', 'budget-exhausted'] as const) {
+  test(`研究模式处理格式错误的工具参数 (${scenario})`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'rr-malformed-'))
+    t.after(() => rm(root, { recursive: true, force: true }))
+    const url = 'https://example.com/notice'
+    const call = (name: string, args: string) => ({
+      id: name, type: 'function', function: { name, arguments: args },
+    })
+    const badClaim = call('submit_claim', '{"citations":')
+    const goodClaim = call('submit_claim', JSON.stringify({
+      statement: '报名尚未开放', citations: [{ sourceId: 's1', location: 1, quote: '报名尚未开放。' }],
+    }))
+    const responses = [
+      { tool_calls: [call('web_fetch', JSON.stringify({ url }))] },
+      ...(scenario === 'budget-exhausted' ? [{ tool_calls: [call('web_search', '{"query":"公告"}')] }] : []),
+      { tool_calls: [badClaim] },
+      ...(scenario === 'corrected' ? [{ tool_calls: [goodClaim] }, { content: '报名尚未开放。' }]
+        : scenario === 'invalid-again' ? [{ tool_calls: [badClaim] }] : []),
+    ]
+    const requests: { messages: { role: string; content: string }[]; tools?: unknown[] }[] = []
+    t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+      requests.push(JSON.parse(init.body as string))
+      assert.ok(responses.length, '模型调用不可超过用例预算')
+      return Response.json({ choices: [{ message: responses.shift() }] })
+    })
+    let reads = 0
+    const task = { id: 'malformed', question: '报名', searchLimit: 0, readLimit: 1 }
+    const run = runResearch(task, {
+      root, apiKey: 'fixture', llm: new OpenAICompatibleLlm({ apiKey: 'fixture' }),
+      readPage: async (address) => {
+        if (address.endsWith('/robots.txt')) return { url: address, status: 404, contentType: '', text: '' }
+        reads++
+        return { url: address, status: 200, contentType: 'text/plain', text: '报名尚未开放。' }
+      },
+    })
+    if (scenario === 'corrected') {
+      const finished = await run
+      assert.equal(finished.status, 'done')
+      assert.match(await readFile(join(root, task.id, 'runs', finished.id, 'report.md'), 'utf8'), /引文已匹配/)
+      assert.equal(requests[3].tools, undefined)
+    } else {
+      await assert.rejects(run, /无法解析的工具参数：submit_claim/)
+      const [id] = await readdir(join(root, task.id, 'runs'))
+      assert.equal((await createLedger(root).loadRun(task.id, id)).status, 'failed')
+    }
+    assert.equal(responses.length, 0)
+    assert.equal(reads, 1)
+    const correction = requests[2].messages.at(-1)!
+    if (scenario === 'budget-exhausted') assert.equal(correction.role, 'tool')
+    else {
+      assert.equal(correction.role, 'user')
+      assert.match(correction.content, /重新调用 submit_claim/)
+      assert.ok(requests[2].messages.some(message => message.role === 'tool' && message.content.includes('报名尚未开放')))
+    }
+  })
+}

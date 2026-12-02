@@ -120,6 +120,8 @@ export async function runResearch(input: ResearchTask, options: {
       tools: [submitClaimTool(snapshots, claim => claims.push(claim))],
       maxSteps: searchLimit + readLimit + 3,
       maxToolOutput: 20_000,
+      retryToolArgumentsFor: 'submit_claim',
+      requireAnswer: true,
     })
     const answer = await agent.run(task.question, options.signal)
     if (storageError) throw storageError

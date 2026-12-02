@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { InvalidToolArgumentsError } from '../llm/index.ts'
 import { ToolExecutionError } from '../tools/execution-error.ts'
 import type { Session } from '../session/index.ts'
 import type { AgentTool, Llm, Message, ToolCall } from '../types.ts'
@@ -12,6 +13,8 @@ export interface AgentLoopOptions {
   maxToolOutput: number
   onDelta?: (text: string) => void
   answerFormat?: string
+  retryToolArgumentsFor?: string
+  requireAnswer?: boolean
 }
 
 export const FINAL_STEP_NOTE = '本轮工具调用额度已用尽，不再提供任何工具。请只输出最终回答；不要输出工具调用、工具名或调用标记。'
@@ -35,20 +38,40 @@ export async function runAgentTurn(
     : onDelta
 
   let pendingCalls: ToolCall[] = []
+  let correction: InvalidToolArgumentsError | undefined
+  let retriedToolArguments = false
   try {
     for (let step = 1; step <= maxSteps; step++) {
       signal.throwIfAborted()
       session.append({ type: 'step/start', turnId, step })
       // The last call runs without tools so the turn always ends with an answer.
       const lastStep = step === maxSteps
-      const reply = await llm.complete({
-        messages: modelHistory(session, systemPrompt, lastStep),
-        tools: lastStep ? [] : [...tools.values()],
-        signal,
-        onDelta: emit,
-      })
+      const messages = modelHistory(session, systemPrompt, lastStep)
+      if (correction) {
+        messages.push({
+          role: 'user',
+          content: `${correction.message}。请复用已读取的资料，用合法 JSON 对象重新调用 ${correction.toolName}。`,
+        })
+      }
+      let reply
+      try {
+        reply = await llm.complete({ messages, tools: lastStep ? [] : [...tools.values()], signal, onDelta: emit })
+      } catch (error) {
+        // The final step only answers, so a correction needs a tool-enabled step.
+        if (!(error instanceof InvalidToolArgumentsError) || error.toolName !== options.retryToolArgumentsFor ||
+          retriedToolArguments || step + 1 >= maxSteps || signal.aborted) throw error
+        correction = error
+        retriedToolArguments = true
+        session.append({ type: 'step/end', turnId, step })
+        continue
+      }
       signal.throwIfAborted()
       const toolCalls = lastStep ? undefined : reply.toolCalls
+      const toolToCorrect = correction?.toolName
+      if (toolToCorrect && !toolCalls?.some(call => call.name === toolToCorrect)) {
+        throw new Error(`模型未重新提交工具调用：${toolToCorrect}`)
+      }
+      correction = undefined
 
       const assistant: Message = {
         role: 'assistant',
@@ -80,6 +103,9 @@ export async function runAgentTurn(
         }
         const flushed = filter?.flush()
         if (flushed) onDelta?.(flushed)
+        if (!answer && options.requireAnswer) {
+          throw new Error(truncated ? '模型输出达到长度上限，未生成最终回答' : '模型未生成最终回答')
+        }
         const finalAnswer = answer || (raw.trim() ? '(模型只返回了工具调用，未给出最终回答)' : '(模型未返回文本)')
         session.append({ type: 'step/end', turnId, step })
         session.append({

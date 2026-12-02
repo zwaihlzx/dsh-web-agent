@@ -10,6 +10,15 @@ export interface OpenAICompatibleOptions {
 
 type WireMessage = Record<string, unknown>
 
+export class InvalidToolArgumentsError extends Error {
+  readonly toolName: string
+
+  constructor(toolName: string, reason: string) {
+    super(`${reason}：${toolName}`)
+    this.toolName = toolName
+  }
+}
+
 export class OpenAICompatibleLlm implements Llm {
   private readonly apiKey: string
   private readonly baseUrl: string
@@ -258,18 +267,7 @@ function mergeStreamedToolCalls(current: StreamedToolCall[], deltas: unknown[]):
 function finishStreamedToolCalls(streamed: StreamedToolCall[]): ToolCall[] {
   return streamed
     .filter(call => call.id && call.name)
-    .map((call) => {
-      let args: unknown
-      try {
-        args = JSON.parse(call.arguments || '{}')
-      } catch {
-        throw new Error(`模型返回了无法解析的工具参数：${call.name}`)
-      }
-      if (!args || typeof args !== 'object' || Array.isArray(args)) {
-        throw new Error(`工具参数必须是对象：${call.name}`)
-      }
-      return { id: call.id, name: call.name, arguments: args as Record<string, unknown> }
-    })
+    .map(call => parseToolArguments(call.id, call.name, call.arguments))
 }
 
 function toWireMessage(message: Message): WireMessage {
@@ -293,18 +291,18 @@ function toWireMessage(message: Message): WireMessage {
 }
 
 function parseToolCall(call: WireToolCall): ToolCall {
+  return parseToolArguments(call.id, call.function.name, call.function.arguments)
+}
+
+function parseToolArguments(id: string, name: string, raw: string): ToolCall {
   let args: unknown
   try {
-    args = JSON.parse(call.function.arguments || '{}')
+    args = JSON.parse(raw || '{}')
   } catch {
-    throw new Error(`模型返回了无法解析的工具参数：${call.function.name}`)
+    throw new InvalidToolArgumentsError(name, '模型返回了无法解析的工具参数')
   }
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
-    throw new Error(`工具参数必须是对象：${call.function.name}`)
+    throw new InvalidToolArgumentsError(name, '工具参数必须是对象')
   }
-  return {
-    id: call.id,
-    name: call.function.name,
-    arguments: args as Record<string, unknown>,
-  }
+  return { id, name, arguments: args as Record<string, unknown> }
 }

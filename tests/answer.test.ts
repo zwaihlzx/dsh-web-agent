@@ -299,26 +299,33 @@ test('引文用省略号连接非连续片段时，逐个片段逐字定位', ()
   session.append({ type: 'turn/start', turnId: 't', input: '问' })
   session.append({ type: 'tool/start', turnId: 't', step: 1, call })
   session.append({ type: 'tool/end', turnId: 't', step: 1, call,
-    output: JSON.stringify({ url, title: '公报', text: '全国居民人均可支配收入41314元，比上年增长5.3%。城镇居民54188元。农村居民23119元。' }) })
-  const answer = `[公报](${url})〔原文：全国居民人均可支配收入41314元……城镇居民54188元……农村居民23119元〕`
+    output: JSON.stringify({ url, title: '公报',
+      text: '全国居民人均可支配收入41314元，比上年增长5.3%。城镇居民54188元。农村居民23119元。\n\n下次公报计划尚未公布。' }) })
+  const answer = [
+    `[公报](${url})〔原文：全国居民人均可支配收入41314元……城镇居民54188元……农村居民23119元〕`,
+    `[倒序](${url})〔原文：农村居民23119元……城镇居民54188元〕`,
+    `[跨片段](${url})〔原文：农村居民23119元……下次公报计划尚未公布〕`,
+  ].join(' ')
   session.append({ type: 'turn/end', turnId: 't', output: answer, answerFormat: quotedAnswerFormat })
   const result = inspectAnswerEvidence(answer, session.snapshot())
-  assert.deepEqual(result.quoteChecks.map(item => item.status), ['matched'])
-  assert.equal(result.answer, `[公报](${url})`)
+  assert.deepEqual(result.quoteChecks.map(item => item.status), ['matched', 'not_found', 'not_found'])
+  assert.equal(result.answer, `[公报](${url}) 倒序（引文未核实） 跨片段（引文未核实）`)
 })
 
-test('引文省略个别字仍能定位，替换字词则不能', () => {
+test('网页引文保留否定词，完整英文句子可以匹配', () => {
   const url = 'https://example.org/report'
   const session = new Session()
   const call = { id: 'read', name: 'web_fetch', arguments: { url } }
   session.append({ type: 'turn/start', turnId: 't', input: '问' })
   session.append({ type: 'tool/start', turnId: 't', step: 1, call })
   session.append({ type: 'tool/end', turnId: 't', step: 1, call,
-    output: JSON.stringify({ url, title: '公报', text: '全年居民人均可支配收入41314元，比上年名义增长5.3%。' }) })
-  const answer = `[公报](${url})〔原文：比上年增长5.3%〕 [替换](${url})〔原文：比上年降低5.3%〕`
+    output: JSON.stringify({ url, title: '公报', text: '学校尚未开放报名。 applications are not open' }) })
+  const answer = `[公报](${url})〔原文：学校开放报名〕 [英文](${url})〔原文：applications are not open〕`
   session.append({ type: 'turn/end', turnId: 't', output: answer, answerFormat: quotedAnswerFormat })
   const result = inspectAnswerEvidence(answer, session.snapshot())
-  assert.deepEqual(result.quoteChecks.map(item => item.status), ['matched', 'not_found'])
+  assert.deepEqual(result.quoteChecks.map(item => item.status), ['not_found', 'matched'])
+  assert.match(result.answer, /公报（引文未核实）/)
+  assert.deepEqual(result.evidence, [{ label: '英文', url, quote: 'applications are not open' }])
 })
 
 test('全角标点与弯引号不影响引文定位', () => {
@@ -329,7 +336,7 @@ test('全角标点与弯引号不影响引文定位', () => {
   session.append({ type: 'tool/start', turnId: 't', step: 1, call })
   session.append({ type: 'tool/end', turnId: 't', step: 1, call,
     output: JSON.stringify({ url, title: '航天', text: '11月3日9时32分，梦天实验舱完成转位，标志着中国空间站“T”字基本构型组装完成。' }) })
-  const answer = `[航天](${url})〔原文：11月3日9时32分，梦天实验舱完成转位，标志着中国空间站'T'字基本构型组装完成〕`
+  const answer = `[航天](${url})〔原文：11月3日9时32分，梦天实验舱完成转位，标志着中国空间站"T"字基本构型组装完成〕`
   session.append({ type: 'turn/end', turnId: 't', output: answer, answerFormat: quotedAnswerFormat })
   const result = inspectAnswerEvidence(answer, session.snapshot())
   assert.deepEqual(result.quoteChecks.map(item => item.status), ['matched'])

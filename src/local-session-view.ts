@@ -4,7 +4,7 @@ import type { SessionEvent } from './core/types.ts'
 import type { SessionRecord } from './core/session/store.ts'
 import { collectToolTraces, type ToolTrace } from './core/session/trace.ts'
 import { publicUrl } from './web/http.ts'
-import { quoteMatchesIn } from './web/quote.ts'
+import { strictQuoteMatchesIn } from './web/quote.ts'
 import {
   bareCitationUrl, resolveCitation, snippetMarker, snippetMarkerLengthAt, splitBareCitation, type AnswerCitation,
 } from './ui/answer.js'
@@ -248,6 +248,7 @@ export function citationSnapshot(events: readonly SessionEvent[]): AnswerCitatio
 
 function evidenceBlocks(traces: readonly ToolTrace[]) {
   const sources = new Map<string, EvidenceBlock[]>()
+  const paragraphs = (text: string) => text.split(/\n{2,}/).map(text => ({ text }))
   function add(value: unknown, blocks: EvidenceBlock[]) {
     try {
       const url = publicUrl(value)
@@ -260,7 +261,7 @@ function evidenceBlocks(traces: readonly ToolTrace[]) {
     if (fetched) {
       const text = fetched.text as string
       const blocks: EvidenceBlock[] = []
-      if (fetched.pdf !== true) blocks.push({ text })
+      if (fetched.pdf !== true) blocks.push(...paragraphs(text))
       else if (Array.isArray(fetched.pageRanges) && Array.isArray(fetched.pages)) {
         for (const range of fetched.pageRanges) {
           const { page, start, end } = range ?? {}
@@ -277,7 +278,7 @@ function evidenceBlocks(traces: readonly ToolTrace[]) {
       const result = JSON.parse(trace.output)
       if (!Array.isArray(result?.sources)) continue
       for (const source of result.sources) {
-        if (typeof source?.text === 'string') add(source.url, [{ text: source.text }])
+        if (typeof source?.text === 'string') add(source.url, paragraphs(source.text))
       }
     } catch { /* Older crawl traces may contain display text only. */ }
   }
@@ -288,9 +289,7 @@ function verifyQuote(href: string, quote: string, sources: ReadonlyMap<string, E
   const url = new URL(href)
   const page = /^#page=([1-9]\d*)$/i.exec(url.hash)?.[1]
   url.hash = ''
-  // A passage may join non-contiguous spans with ellipses or semicolons; each fragment must appear
-  // verbatim in the read text (as a subsequence, so dropped words still match), in order.
-  const block = sources.get(url.href)?.find(item => (!page || item.page === Number(page)) && quoteMatchesIn(item.text, quote))
+  const block = sources.get(url.href)?.find(item => (!page || item.page === Number(page)) && strictQuoteMatchesIn(item.text, quote))
   if (block) return block.page ? `${url.href}#page=${block.page}` : href
 }
 

@@ -19,6 +19,8 @@ export interface AgentOptions {
   maxToolOutput?: number
   onDelta?: (text: string) => void
   answerFormat?: string
+  retryToolArgumentsFor?: string
+  requireAnswer?: boolean
 }
 
 export class Agent {
@@ -32,6 +34,8 @@ export class Agent {
   private readonly maxToolOutput: number
   private readonly onDelta?: (text: string) => void
   private readonly answerFormat?: string
+  private readonly retryToolArgumentsFor?: string
+  private readonly requireAnswer?: boolean
   private readonly ownsScope: boolean
   private uninstallPlugins?: () => void
 
@@ -45,6 +49,8 @@ export class Agent {
     this.maxToolOutput = options.maxToolOutput ?? 20_000
     this.onDelta = options.onDelta
     this.answerFormat = options.answerFormat
+    this.retryToolArgumentsFor = options.retryToolArgumentsFor
+    this.requireAnswer = options.requireAnswer
     this.ownsScope = options.scope === undefined
     this.scope = options.scope ?? createScope(this)
 
@@ -63,6 +69,8 @@ export class Agent {
       maxToolOutput: this.maxToolOutput,
       onDelta: this.onDelta,
       answerFormat: this.answerFormat,
+      retryToolArgumentsFor: this.retryToolArgumentsFor,
+      requireAnswer: this.requireAnswer,
     }, input, signal)
   }
 
