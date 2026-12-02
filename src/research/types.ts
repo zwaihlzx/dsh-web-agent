@@ -2,7 +2,6 @@ export interface RawPage {
   url: string
   title: string
   text: string
-  truncated: boolean
   pdf?: { pages: { page: number; text: string }[] }
 }
 
@@ -16,7 +15,7 @@ export interface SourceSnapshot {
   fetchedAt: string
   publishedAt?: string
   contentHash: string
-  truncated: boolean
+  previewTruncated?: boolean
   fragments: SourceFragment[]
 }
 
@@ -30,6 +29,7 @@ export interface VerifiedCitation {
   quote: string
   url: string
   status: CitationStatus
+  kind?: SourceSnapshot['kind']
   reason?: string
 }
 export interface VerifiedClaim { id: string; statement: string; citations: VerifiedCitation[] }
@@ -46,6 +46,7 @@ export interface ResearchTask {
 export interface ResearchRun {
   id: string
   taskId: string
+  task?: ResearchTask
   startedAt: string
   finishedAt?: string
   model: string

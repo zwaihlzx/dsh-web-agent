@@ -1,0 +1,7 @@
+{
+  "id": "pdf",
+  "question": "阅读 NIST《Secure Hash Standard》原始 PDF https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.180-4.pdf 。核对封面标出的出版年月，以及正文第 4 个 PDF 页列出的哈希算法范围。两个事实分别提供对应的 PDF 实际页码和短引文。只核对这份历史版本。",
+  "siteAllowlist": ["nvlpubs.nist.gov"],
+  "searchLimit": 0,
+  "readLimit": 1
+}

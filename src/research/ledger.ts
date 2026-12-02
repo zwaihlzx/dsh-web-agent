@@ -1,58 +1,93 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import type { EvidenceClaim, ResearchRun, ResearchTask, SourceSnapshot } from './types.ts'
 
-export function randomId(prefix: string): string {
-  return `${prefix}-${randomUUID().slice(0, 8)}`
+export function assertResearchId(id: unknown): asserts id is string {
+  if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id)) {
+    throw new Error('研究 ID 必须由 1–64 位字母、数字、连字符或下划线组成，并以字母或数字开头')
+  }
 }
 
 export interface Ledger {
   root: string
   saveTask(task: ResearchTask): Promise<void>
   loadTask(id: string): Promise<ResearchTask>
-  startRun(taskId: string): Promise<ResearchRun>
+  startRun(taskId: string, metadata?: { task?: ResearchTask; model?: string; promptVersion?: string }): Promise<ResearchRun>
   loadRun(taskId: string, runId: string): Promise<ResearchRun>
+  saveRun(run: ResearchRun): Promise<void>
   saveSnapshot(taskId: string, runId: string, snapshot: SourceSnapshot): Promise<void>
   loadSnapshots(taskId: string, runId: string): Promise<SourceSnapshot[]>
   saveClaims(taskId: string, runId: string, claims: readonly EvidenceClaim[]): Promise<void>
   loadClaims(taskId: string, runId: string): Promise<EvidenceClaim[]>
+  saveAnswer(taskId: string, runId: string, answer: string): Promise<void>
+  saveReport(taskId: string, runId: string, report: string): Promise<void>
   finishRun(taskId: string, runId: string, status: ResearchRun['status'], error?: string): Promise<void>
 }
 
-async function writeJson(path: string, value: unknown): Promise<void> {
-  await mkdir(join(path, '..'), { recursive: true })
-  await writeFile(path, JSON.stringify(value, null, 2), 'utf8')
+async function writeText(path: string, text: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true })
+  const temporary = path + '.' + randomUUID() + '.tmp'
+  try {
+    await writeFile(temporary, text, 'utf8')
+    await rename(temporary, path)
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
+function writeJson(path: string, value: unknown): Promise<void> {
+  return writeText(path, JSON.stringify(value, null, 2))
 }
 
 export function createLedger(root: string): Ledger {
-  const runDir = (taskId: string, runId: string) => join(root, taskId, 'runs', runId)
-  return {
+  const taskDir = (id: string) => {
+    assertResearchId(id)
+    return join(root, id)
+  }
+  const runDir = (taskId: string, runId: string) => {
+    assertResearchId(runId)
+    return join(taskDir(taskId), 'runs', runId)
+  }
+  const ledger: Ledger = {
     root,
-    async saveTask(task) { await writeJson(join(root, task.id, 'task.json'), task) },
-    async loadTask(id) { return JSON.parse(await readFile(join(root, id, 'task.json'), 'utf8')) },
+    async saveTask(task) { await writeJson(join(taskDir(task.id), 'task.json'), task) },
+    async loadTask(id) { return JSON.parse(await readFile(join(taskDir(id), 'task.json'), 'utf8')) },
     async loadRun(taskId, runId) { return JSON.parse(await readFile(join(runDir(taskId, runId), 'run.json'), 'utf8')) },
-    async startRun(taskId) {
-      const run: ResearchRun = { id: randomId('run'), taskId, startedAt: new Date().toISOString(), model: '', promptVersion: '', status: 'running', searchQueries: [], fetches: [] }
-      await writeJson(join(runDir(taskId, run.id), 'run.json'), run)
+    async saveRun(run) { await writeJson(join(runDir(run.taskId, run.id), 'run.json'), run) },
+    async startRun(taskId, metadata = {}) {
+      const task = metadata.task ?? await ledger.loadTask(taskId)
+      const run: ResearchRun = {
+        id: 'run-' + randomUUID(), taskId, task, startedAt: new Date().toISOString(),
+        model: metadata.model ?? '', promptVersion: metadata.promptVersion ?? '',
+        status: 'running', searchQueries: [], fetches: [],
+      }
+      await ledger.saveRun(run)
       return run
     },
-    async saveSnapshot(taskId, runId, snapshot) { await writeJson(join(runDir(taskId, runId), 'sources', `${snapshot.id}.json`), snapshot) },
+    async saveSnapshot(taskId, runId, snapshot) {
+      assertResearchId(snapshot.id)
+      await writeJson(join(runDir(taskId, runId), 'sources', snapshot.id + '.json'), snapshot)
+    },
     async loadSnapshots(taskId, runId) {
       const dir = join(runDir(taskId, runId), 'sources')
-      const { readdir } = await import('node:fs/promises')
-      const names = await readdir(dir).catch(() => [])
-      return Promise.all(names.filter(n => n.endsWith('.json')).map(n => readFile(join(dir, n), 'utf8').then(JSON.parse)))
+      const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return []
+        throw error
+      })
+      return Promise.all(names.filter(name => name.endsWith('.json')).sort((a, b) => Number(a.slice(1, -5)) - Number(b.slice(1, -5))).map(name =>
+        readFile(join(dir, name), 'utf8').then(JSON.parse),
+      ))
     },
     async saveClaims(taskId, runId, claims) { await writeJson(join(runDir(taskId, runId), 'claims.json'), claims) },
     async loadClaims(taskId, runId) { return JSON.parse(await readFile(join(runDir(taskId, runId), 'claims.json'), 'utf8')) },
+    async saveAnswer(taskId, runId, answer) { await writeText(join(runDir(taskId, runId), 'answer.md'), answer + '\n') },
+    async saveReport(taskId, runId, report) { await writeText(join(runDir(taskId, runId), 'report.md'), report) },
     async finishRun(taskId, runId, status, error) {
-      const path = join(runDir(taskId, runId), 'run.json')
-      const run: ResearchRun = JSON.parse(await readFile(path, 'utf8'))
-      run.status = status
-      run.finishedAt = new Date().toISOString()
-      if (error !== undefined) run.error = error
-      await writeJson(path, run)
+      const run = await ledger.loadRun(taskId, runId)
+      await ledger.saveRun({ ...run, status, error, finishedAt: new Date().toISOString() })
     },
   }
+  return ledger
 }

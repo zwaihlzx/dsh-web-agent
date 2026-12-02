@@ -1,24 +1,36 @@
+import { hashFragments } from './snapshot.ts'
 import type { SourceSnapshot } from './types.ts'
 
 export interface RunDiff {
-  added: string[]      // 当前 run 有、基线没有的 URL
-  changed: string[]    // 两个 run 都有、但内容哈希不同的 URL
-  missing: string[]    // 基线有、当前 run 没有的 URL
-  unchanged: string[]  // 两个 run 都有、哈希相同的 URL
+  added: string[]
+  changed: string[]
+  missing: string[]
+  unchanged: string[]
+}
+
+function latestByUrl(snapshots: readonly SourceSnapshot[]): Map<string, SourceSnapshot> {
+  const byUrl = new Map<string, SourceSnapshot>()
+  for (const snapshot of snapshots) {
+    const prior = byUrl.get(snapshot.url)
+    if (!prior || prior.fetchedAt < snapshot.fetchedAt ||
+      (prior.fetchedAt === snapshot.fetchedAt && prior.id.localeCompare(snapshot.id, 'en', { numeric: true }) < 0)) {
+      byUrl.set(snapshot.url, snapshot)
+    }
+  }
+  return byUrl
 }
 
 export function diffRuns(baseline: readonly SourceSnapshot[], current: readonly SourceSnapshot[]): RunDiff {
-  const baseByUrl = new Map(baseline.map(s => [s.url, s]))
-  const added: string[] = []
-  const changed: string[] = []
-  const unchanged: string[] = []
-  for (const s of current) {
-    const old = baseByUrl.get(s.url)
-    if (!old) added.push(s.url)
-    else if (old.contentHash !== s.contentHash) changed.push(s.url)
-    else unchanged.push(s.url)
+  const before = latestByUrl(baseline)
+  const after = latestByUrl(current)
+  const diff: RunDiff = { added: [], changed: [], missing: [], unchanged: [] }
+  for (const url of [...new Set([...before.keys(), ...after.keys()])].sort()) {
+    const old = before.get(url)
+    const fresh = after.get(url)
+    if (!old) diff.added.push(url)
+    else if (!fresh) diff.missing.push(url)
+    else if (hashFragments(old.kind, old.fragments) === hashFragments(fresh.kind, fresh.fragments)) diff.unchanged.push(url)
+    else diff.changed.push(url)
   }
-  const currentUrls = new Set(current.map(s => s.url))
-  const missing = baseline.filter(s => !currentUrls.has(s.url)).map(s => s.url)
-  return { added, changed, missing, unchanged }
+  return diff
 }

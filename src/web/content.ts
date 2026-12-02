@@ -107,9 +107,20 @@ function robotsPath(value: string): string {
     })
 }
 
-export function pageJson(source: { url: string; requestedUrl?: string; title: string } & (
+export interface ReadEvidence {
+  sourceId: string
+  fragments: readonly { index: number; text: string }[]
+}
+
+type PageContent = { url: string; requestedUrl?: string; title: string } & (
   { text: string; links?: readonly PageLink[] } | { pages: readonly PdfPage[] }
-)): string {
+)
+
+export function pageJson(source: PageContent, evidence?: ReadEvidence): string {
+  return pagePreview(source, evidence).json
+}
+
+export function pagePreview(source: PageContent, evidence?: ReadEvidence): { json: string; truncated: boolean } {
   const { url, requestedUrl, title } = source
   const pageRanges: { page: number; start: number; end: number }[] = []
   let fullText = ''
@@ -121,11 +132,14 @@ export function pageJson(source: { url: string; requestedUrl?: string; title: st
       pageRanges.push({ page, start, end: fullText.length })
     }
   } else {
-    fullText = source.text
+    fullText = evidence
+      ? evidence.fragments.map(fragment => `[片段 ${fragment.index}]\n${fragment.text}`).join('\n\n')
+      : source.text
   }
   const linkList = 'links' in source ? source.links : undefined
   const serialize = (text: string, links: typeof linkList) => JSON.stringify({
     url, requestedUrl, title, text,
+    ...(evidence ? { sourceId: evidence.sourceId } : {}),
     ...(links?.length ? { links } : {}),
     ...('pages' in source ? {
       pdf: true,
@@ -137,16 +151,17 @@ export function pageJson(source: { url: string; requestedUrl?: string; title: st
     ...(links !== linkList ? { linksTruncated: true } : {}),
   })
   let links = linkList
-  let text = fullText.slice(0, 6000)
+  const outputLimit = evidence ? 20_000 : 12_000
+  let text = fullText.slice(0, evidence ? 12_000 : 6_000)
   // Keep a small body reserve: if links alone squeeze it out, drop links first instead of text.
   const reserve = Math.min(1000, fullText.length)
-  if (links?.length && serialize(fullText.slice(0, reserve), links).length > 12_000) links = undefined
+  if (links?.length && serialize(fullText.slice(0, reserve), links).length > outputLimit) links = undefined
   let result = serialize(text, links)
-  while (result.length > 12_000) {
+  while (result.length > outputLimit) {
     if (text.length) text = text.slice(0, Math.floor(text.length * 0.8))
     else if (links?.length) links = undefined
     else break
     result = serialize(text, links)
   }
-  return result
+  return { json: result, truncated: text.length < fullText.length }
 }

@@ -1,4 +1,4 @@
-import { quoteMatchesIn } from '../web/quote.ts'
+import { strictQuoteMatchesIn } from '../web/quote.ts'
 import type { EvidenceClaim, SourceSnapshot, VerifiedCitation, VerifiedClaim } from './types.ts'
 
 export function verifyClaim(claim: EvidenceClaim, snapshots: ReadonlyMap<string, SourceSnapshot>): VerifiedClaim {
@@ -7,14 +7,16 @@ export function verifyClaim(claim: EvidenceClaim, snapshots: ReadonlyMap<string,
     if (!snapshot) {
       return { sourceId: ref.sourceId, location: ref.location, quote: ref.quote, url: '', status: 'unknown_source', reason: '没有这个来源 ID 的快照' }
     }
+    const citation = { ...ref, url: snapshot.url, kind: snapshot.kind }
     const fragment = snapshot.fragments.find(f => f.index === ref.location)
     if (!fragment) {
-      return { sourceId: ref.sourceId, location: ref.location, quote: ref.quote, url: snapshot.url, status: 'no_location', reason: `片段/页码 ${ref.location} 超出范围` }
+      return { ...citation, status: 'no_location', reason: `片段/页码 ${ref.location} 超出范围` }
     }
-    if (!quoteMatchesIn(fragment.text, ref.quote)) {
-      return { sourceId: ref.sourceId, location: ref.location, quote: ref.quote, url: snapshot.url, status: 'not_found', reason: '找不到逐字引文' }
+    if (!strictQuoteMatchesIn(fragment.text, ref.quote)) {
+      return { ...citation, status: 'not_found', reason: '找不到逐字引文' }
     }
-    return { sourceId: ref.sourceId, location: ref.location, quote: ref.quote, url: snapshot.url, status: 'matched' }
+    const url = snapshot.kind === 'pdf' ? new URL(`#page=${ref.location}`, snapshot.url).href : snapshot.url
+    return { ...citation, url, status: 'matched' }
   })
   return { id: claim.id, statement: claim.statement, citations }
 }

@@ -18,7 +18,7 @@ test('账本保存并读回任务、运行、快照和结论', async () => {
     assert.equal(run.taskId, 't1')
     assert.equal(run.status, 'running')
 
-    const snap: SourceSnapshot = { id: 's1', url: 'https://a/x', title: 'T', kind: 'html', fetchedAt: '2026-01-01T00:00:00Z', contentHash: 'h', truncated: false, fragments: [{ index: 1, text: '正文' }] }
+    const snap: SourceSnapshot = { id: 's1', url: 'https://a/x', title: 'T', kind: 'html', fetchedAt: '2026-01-01T00:00:00Z', contentHash: 'h', fragments: [{ index: 1, text: '正文' }] }
     await ledger.saveSnapshot('t1', run.id, snap)
     assert.deepEqual((await ledger.loadSnapshots('t1', run.id)).map(s => s.id), ['s1'])
 

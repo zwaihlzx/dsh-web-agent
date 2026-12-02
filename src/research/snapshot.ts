@@ -10,18 +10,22 @@ export function splitFragments(text: string): SourceFragment[] {
     .map((text, i) => ({ index: i + 1, text }))
 }
 
+export function hashFragments(kind: SourceSnapshot['kind'], fragments: readonly SourceFragment[]): string {
+  return hashText(JSON.stringify([kind, fragments.map(({ index, text }) => [index, text.replace(/\r\n/g, '\n').trim()])]))
+}
+
 export function snapshotFromRaw(raw: RawPage, id: string): SourceSnapshot {
   const fragments = raw.pdf
     ? raw.pdf.pages.map(p => ({ index: p.page, text: p.text }))
     : splitFragments(raw.text)
+  const kind = raw.pdf ? 'pdf' : 'html'
   return {
     id,
     url: raw.url,
     title: raw.title,
-    kind: raw.pdf ? 'pdf' : 'html',
+    kind,
     fetchedAt: new Date().toISOString(),
-    contentHash: hashText(fragments.map(f => f.text).join('\n')),
-    truncated: raw.truncated,
+    contentHash: hashFragments(kind, fragments),
     fragments,
   }
 }

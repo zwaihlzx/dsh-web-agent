@@ -1,0 +1,7 @@
+{
+  "id": "notice",
+  "question": "查英国驻印度高级专员公署在 GOV.UK 发布的 2027–2028 Chevening 奖学金公告，分别核对印度申请人的报名截止日期，以及公告对国籍和工作经验的要求。先搜索该公告，再读取对应原文。查询未找到时可直接读 https://www.gov.uk/government/news/applications-open-for-2027-to-2028-chevening-scholarships-to-study-in-the-uk 。这是一道历史资料核对题。",
+  "siteAllowlist": ["gov.uk"],
+  "searchLimit": 1,
+  "readLimit": 2
+}

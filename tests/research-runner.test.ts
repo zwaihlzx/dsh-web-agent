@@ -1,19 +1,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createWebTools } from '../src/web/tools.ts'
 import { runResearch } from '../src/research/runner.ts'
 import { createLedger } from '../src/research/ledger.ts'
 import { submitClaimTool } from '../src/research/claims-tool.ts'
+import { snapshotFromRaw } from '../src/research/snapshot.ts'
 import type { Llm } from '../src/core/index.ts'
 
 test('web_fetch 在截断前通过 onRead 回调完整正文', async () => {
   const seen: { url: string; text: string }[] = []
   const [, fetchPage] = createWebTools({
     apiKey: 'fixture',
-    onRead: raw => seen.push({ url: raw.url, text: raw.text }),
+    onRead(raw) { seen.push({ url: raw.url, text: raw.text }) },
     readPage: async url => url.endsWith('/robots.txt')
       ? { url, status: 404, contentType: '', text: '' }
       : { url, status: 200, contentType: 'text/html', text: `<title>T</title><p>${'正文'.repeat(5000)}</p>` },
@@ -23,24 +26,82 @@ test('web_fetch 在截断前通过 onRead 回调完整正文', async () => {
   assert.ok(seen[0].text.length > 6000) // 未被 pageJson 截断
 })
 
-test('runResearch 走通检索→快照→落账本并标记 done', async () => {
+test('研究读取可见超出普通读取字符上限的编号原文', async () => {
+  const raw = '前言'.repeat(4500) + '\n\n关键正文。'
+  const options = {
+    apiKey: 'fixture',
+    readPage: async (url: string) => url.endsWith('/robots.txt')
+      ? { url, status: 404, contentType: '', text: '' }
+      : { url, status: 200, contentType: 'text/plain', text: raw },
+  }
+  const [, ordinary] = createWebTools(options)
+  const [, research] = createWebTools({
+    ...options,
+    onRead(page) {
+      const snapshot = snapshotFromRaw(page, 's1')
+      return { sourceId: snapshot.id, fragments: snapshot.fragments }
+    },
+  })
+  const args = { url: 'https://example.com/long' }
+  const context = { signal: new AbortController().signal }
+  const normalResult = JSON.parse(await ordinary.execute(args, context))
+  const researchResult = JSON.parse(await research.execute(args, context))
+  assert.equal(normalResult.truncated, true)
+  assert.match(researchResult.text, /\[片段 2\]\n关键正文/)
+})
+
+test('模型收到错引反馈后修正结论，简报可离线重建', async () => {
   const llm: Llm = { async complete({ messages }) {
-    const read = messages.filter(m => m.role === 'tool')
-    if (!read.length) return { toolCalls: [{ id: 'f', name: 'web_fetch', arguments: { url: 'https://example.com/doc' } }] }
-    return { content: '报名截止 5 月 1 日' }
+    const output = messages.filter(m => m.role === 'tool')
+    if (!output.length) return { toolCalls: [{ id: 'f', name: 'web_fetch', arguments: { url: 'https://example.com/doc' } }] }
+    if (output.length === 1 || output.length === 2) {
+      const read = JSON.parse(output[0].content)
+      assert.match(read.sourceId, /^s[1-9]/)
+      assert.equal(read.truncated, true)
+      assert.doesNotMatch(read.text, /完整快照尾部/)
+      const [, location, quote] = /\[片段 (\d+)\]\n(报名尚未开放。)/.exec(read.text)!
+      const firstAttempt = output.length === 1
+      if (!firstAttempt) assert.match(output[1].content, /s1 片段 1.*找不到逐字引文/)
+      const claim = {
+        statement: firstAttempt ? '报名开放' : '报名尚未开放',
+        citations: [{ sourceId: read.sourceId, location: Number(location), quote: firstAttempt ? '报名开放。' : quote }],
+      }
+      return { toolCalls: [{ id: firstAttempt ? 'bad' : 'good', name: 'submit_claim', arguments: claim }] }
+    }
+    assert.match(output[2].content, /已记录/)
+    return { content: '报名尚未开放。' }
   } }
   const root = await mkdtemp(join(tmpdir(), 'rr-'))
   try {
     const run = await runResearch({ id: 't1', question: '截止日？', searchLimit: 1, readLimit: 2 }, {
-      llm, apiKey: 'fixture', root,
+      llm, apiKey: 'fixture', root, model: 'fixture-model',
       readPage: async url => url.endsWith('/robots.txt')
         ? { url, status: 404, contentType: '', text: '' }
-        : { url, status: 200, contentType: 'text/html', text: '<main>报名截止 5 月 1 日</main>' },
+        : { url, status: 200, contentType: 'text/html', text: '<main>报名尚未开放。\n\n' + '背景'.repeat(7000) + '完整快照尾部</main>' },
     })
     assert.equal(run.status, 'done')
-    const snaps = await createLedger(root).loadSnapshots('t1', run.id)
-    assert.equal(snaps.length, 1)
-    assert.equal(snaps[0].url, 'https://example.com/doc')
+    assert.equal(run.model, 'fixture-model')
+    const ledger = createLedger(root)
+    const [snap] = await ledger.loadSnapshots('t1', run.id)
+    const claims = await ledger.loadClaims('t1', run.id)
+    assert.equal(claims.length, 1)
+    const [claim] = claims
+    assert.equal(claim.statement, '报名尚未开放')
+    assert.equal(snap.previewTruncated, true)
+    assert.match(snap.fragments.at(-1)!.text, /完整快照尾部$/)
+    assert.equal(claim.citations[0].sourceId, snap.id)
+    assert.equal(snap.url, 'https://example.com/doc')
+    const runDir = join(root, 't1', 'runs', run.id)
+    assert.equal(await readFile(join(runDir, 'answer.md'), 'utf8'), '报名尚未开放。\n')
+    const reportPath = join(runDir, 'report.md')
+    const report = await readFile(reportPath, 'utf8')
+    assert.match(report, /引文已匹配/)
+    assert.match(report, /模型预览已截断/)
+    const cli = fileURLToPath(new URL('../src/research-cli.ts', import.meta.url))
+    execFileSync(process.execPath, [cli, 'verify', '--task', 't1', '--run', run.id, '--root', root], {
+      env: {}, stdio: 'pipe',
+    })
+    assert.equal(await readFile(reportPath, 'utf8'), report)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -48,7 +109,8 @@ test('runResearch 走通检索→快照→落账本并标记 done', async () => 
 
 test('submit_claim 工具把结构化结论收集到回调', async () => {
   const claims: { id: string; statement: string; citations: unknown[] }[] = []
-  const tool = submitClaimTool(c => claims.push(c))
+  const snap = snapshotFromRaw({ url: 'https://example.com/doc', title: '', text: '原文' }, 's1')
+  const tool = submitClaimTool(new Map([[snap.id, snap]]), c => claims.push(c))
   await tool.execute({ statement: '结论', citations: [{ sourceId: 's1', location: 1, quote: '原文' }] }, { signal: new AbortController().signal })
   assert.deepEqual(claims, [{ id: 'c1', statement: '结论', citations: [{ sourceId: 's1', location: 1, quote: '原文' }] }])
 })
@@ -67,4 +129,59 @@ test('allowHosts 白名单在跳转后同样拒绝名单外目标', async () => 
     },
   })
   await assert.rejects(fetchPage.execute({ url: 'https://example.com/doc' }, { signal: new AbortController().signal }), /白名单/)
+})
+
+test('研究任务预算限制实际搜索和正文读取', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'rr-limits-'))
+  let searches = 0
+  let reads = 0
+  try {
+    const run = await runResearch({ id: 'budget', question: '报名', searchLimit: 1, readLimit: 1 }, {
+      root, apiKey: 'fixture',
+      llm: { async complete({ messages }) {
+        const results = messages.filter(message => message.role === 'tool')
+        if (results.length) {
+          assert.match(results[1].content, /搜索次数已达上限 1/)
+          assert.match(results[3].content, /网页读取次数已达上限 1/)
+          return { content: '证据不足。' }
+        }
+        return { toolCalls: [
+          { id: 's1', name: 'web_search', arguments: { query: '首次' } },
+          { id: 's2', name: 'web_search', arguments: { query: '超限' } },
+          { id: 'r1', name: 'web_fetch', arguments: { url: 'https://example.com/1' } },
+          { id: 'r2', name: 'web_fetch', arguments: { url: 'https://example.com/2' } },
+        ] }
+      } },
+      searchFetch: async () => { searches++; return Response.json({ results: [] }) },
+      readPage: async (url) => {
+        if (url.endsWith('/robots.txt')) return { url, status: 404, contentType: '', text: '' }
+        reads++
+        return { url, status: 200, contentType: 'text/plain', text: '报名尚未开放。' }
+      },
+    })
+    assert.deepEqual([searches, reads], [1, 1])
+    assert.equal(run.fetches[1].code, 'read_limit')
+    assert.match(await readFile(join(root, 'budget', 'runs', run.id, 'report.md'), 'utf8'), /证据不足/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('模型出错后，账本保存失败状态和任务配置', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'rr-error-'))
+  try {
+    await assert.rejects(runResearch({ id: 'failed', question: '报名', searchLimit: 1, readLimit: 1 }, {
+      root, apiKey: 'fixture', model: 'test-model',
+      llm: { async complete() { throw new Error('模型测试失败') } },
+    }), /模型测试失败/)
+    const [id] = await readdir(join(root, 'failed', 'runs'))
+    const run = await createLedger(root).loadRun('failed', id)
+    assert.equal(run.status, 'failed')
+    assert.equal(run.model, 'test-model')
+    assert.equal(run.task?.question, '报名')
+    assert.equal(run.error, '模型测试失败')
+    assert.ok(run.finishedAt)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

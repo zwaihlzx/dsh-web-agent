@@ -244,6 +244,10 @@ HTTPS 代理模式默认关闭自助注册。管理员可设置 `DSH_ALLOW_REGIS
 
 可以在问题里要求「用两个独立来源核验」，模型会按提示区分已读正文、转载和搜索摘要，并说明证据不足或分歧。
 
+## 研究工作流
+
+`npm run research -- run --task-file research/tasks/notice.json --root research/results` 运行研究任务并生成可点击引文的 Markdown 简报。用 `verify` 从本地快照重建报告，用 `compare` 对比两次运行的来源变化。命令、另外两类任务及实测结果见[研究工作流演示](docs/research-demo.md)。
+
 ## 网站抓取
 
 运行 `npm run local` 并登录，点「网站抓取」，输入公开网站或栏目的网址。页面会显示进度，支持停止、继续、预览和下载 JSON。抓取结果归当前账号。要让助手回答，回到研究会话输入页面显示的「查询抓取任务 <任务ID>」。

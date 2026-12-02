@@ -1,0 +1,7 @@
+{
+  "id": "conflict",
+  "question": "分别读取 ESA 更新后的发布公告 https://www.esa.int/Newsroom/Press_Releases/Updated_Media_Advisory_Webb_telescope_s_first_images 和 NASA 首批图像发布新闻稿 https://www.nasa.gov/news-release/nasa-reveals-webb-telescopes-first-images-of-unseen-universe/ 。核对 2022 年 7 月 11 日和 12 日分别对应哪一步。只提交两条核心结论：从 ESA 原文核对 11 日发布单张图片，从 NASA 原文核对 12 日首批全彩图片与光谱数据发布。每条结论附相应机构的短引文。",
+  "siteAllowlist": ["nasa.gov", "esa.int"],
+  "searchLimit": 0,
+  "readLimit": 2
+}

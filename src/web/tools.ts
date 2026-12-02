@@ -1,7 +1,7 @@
 import type { AgentTool } from '../core/types.ts'
 import type { RawPage } from '../research/types.ts'
 import { ToolExecutionError } from '../core/tools/execution-error.ts'
-import { extractPage, pageJson, robotsAllows } from './content.ts'
+import { extractPage, pagePreview, robotsAllows, type ReadEvidence } from './content.ts'
 import { extractPdf } from './pdf.ts'
 import { publicUrl, readJsonResponse, readPublicPage, type PageResponse } from './http.ts'
 import { dedupeResults, searchCandidateHint, type SearchResult } from './search-results.ts'
@@ -14,6 +14,8 @@ const searchRequestLimit = 8
 const searchResultLimit = 3
 const searchCacheTtlMs = 120_000
 
+type EvidenceRead = ReadEvidence & { savePreview?: (truncated: boolean) => Promise<void> }
+
 export function createWebTools(options: {
   apiKey: string
   searchFetch?: typeof fetch
@@ -21,12 +23,14 @@ export function createWebTools(options: {
   readPdf?: typeof extractPdf
   readTimeoutMs?: number
   onAttempt?: (kind: keyof typeof webLimits) => void
-  onRead?: (raw: RawPage) => void
+  onRead?: (raw: RawPage) => void | EvidenceRead | Promise<void | EvidenceRead>
+  limits?: { search: number; read: number }
   allowHosts?: string[]
 }): AgentTool[] {
   const searchFetch = options.searchFetch ?? fetch
   const readPage = options.readPage ?? readPublicPage
   const readTimeout = options.readTimeoutMs ?? readTimeoutMs
+  const limits = options.limits ?? webLimits
   const searchCache = new Map<string, { at: number; value: string }>()
   // Keep confirmed robots rules for this plugin instance; failures stay uncached so a later path can retry.
   const robotsCache = new Map<string, { at: number; page: PageResponse }>()
@@ -38,7 +42,7 @@ export function createWebTools(options: {
   let pages = 0
   return [{
     name: 'web_search',
-    description: `搜索公开网页，返回最多三条标题、链接和摘要。摘要不代表已读取正文。每轮最多进行 ${webLimits.search} 次实际搜索；额度用完后不要再调用此工具。`,
+    description: `搜索公开网页，返回最多三条标题、链接和摘要。摘要不代表已读取正文。每轮最多进行 ${limits.search} 次实际搜索；额度用完后不要再调用此工具。`,
     parameters: { type: 'object', properties: { query: { type: 'string', description: '具体的搜索关键词' } }, required: ['query'], additionalProperties: false },
     async execute(args, context) {
       if (typeof args.query !== 'string' || !args.query.trim() || args.query.length > 500) {
@@ -49,7 +53,7 @@ export function createWebTools(options: {
       const cached = searchCache.get(query)
       if (cached && Date.now() - cached.at < searchCacheTtlMs) return cached.value
       context.signal.throwIfAborted()
-      if (searches >= webLimits.search) throw new ToolExecutionError('search_limit', `搜索次数已达上限 ${webLimits.search}`)
+      if (searches >= limits.search) throw new ToolExecutionError('search_limit', `搜索次数已达上限 ${limits.search}`)
       searches++
       options.onAttempt?.('search')
       const data = await requestSearch(query, context.signal) as { results?: unknown }
@@ -75,7 +79,7 @@ export function createWebTools(options: {
     },
   }, {
     name: 'web_fetch',
-    description: `读取公开静态网页或 PDF 前八页的可选文字。返回最终来源 URL、标题、正文、截断标记，以及 HTML 中少量带文字的同站链接。同一次读取最多跟随 ${maxRedirects} 次跳转，只计一次。每轮最多读取 ${webLimits.read} 次，不执行网页脚本。`,
+    description: `读取公开静态网页或 PDF 前八页的可选文字。返回最终来源 URL、标题、正文、截断标记，以及 HTML 中少量带文字的同站链接。同一次读取最多跟随 ${maxRedirects} 次跳转，只计一次。每轮最多读取 ${limits.read} 次，不执行网页脚本。`,
     parameters: { type: 'object', properties: { url: { type: 'string', description: '完整 http/https 公网网页地址' } }, required: ['url'], additionalProperties: false },
     async execute(args, context) {
       const url = publicUrl(args.url)
@@ -85,7 +89,7 @@ export function createWebTools(options: {
       if (disallowedAt !== undefined && Date.now() - disallowedAt < robotsCacheTtlMs) {
         throw new ToolExecutionError('site_blocked', 'robots.txt 已明确禁止该地址，本次不再重复读取')
       }
-      if (pages >= webLimits.read) throw new ToolExecutionError('read_limit', `网页读取次数已达上限 ${webLimits.read}`)
+      if (pages >= limits.read) throw new ToolExecutionError('read_limit', `网页读取次数已达上限 ${limits.read}`)
       pages++
       options.onAttempt?.('read')
       const timeout = AbortSignal.timeout(readTimeout)
@@ -254,21 +258,27 @@ export function createWebTools(options: {
         throw new ToolExecutionError('pdf_extract_failed', message)
       })
       if (!extractedPages.length) throw new ToolExecutionError('pdf_no_text', 'PDF 无可提取文字，可能是扫描版')
-      options.onRead?.({ url: page.url, title: '', text: '', truncated: false, pdf: { pages: extractedPages } })
-      return pageJson({ url: page.url, ...requested, title: '', pages: extractedPages })
+      return previewContent(
+        { url: page.url, ...requested, title: '', pages: extractedPages },
+        { url: page.url, title: '', text: '', pdf: { pages: extractedPages } },
+      )
     }
     if (!/^(text\/html|application\/xhtml\+xml|text\/plain)\b/i.test(page.contentType)) {
       throw new ToolExecutionError('unsupported_content_type', '只支持 HTML 或纯文本网页')
     }
     const content = /^text\/plain\b/i.test(page.contentType) ? { title: '', text: page.text.trim() } : extractPage(page.text, page.url)
     if (!content.text) throw new ToolExecutionError('no_static_text', '网页没有可读取的静态正文')
-    options.onRead?.({
-      url: page.url,
-      title: content.title,
-      text: content.text,
-      truncated: content.text.length < page.text.replace(/<[^>]*>/g, '').length, // 粗略标记；HTML 精确截断在阶段 3 由内容哈希兜底
-    })
-    return pageJson({ url: page.url, ...requested, ...content })
+    return previewContent(
+      { url: page.url, ...requested, ...content },
+      { url: page.url, title: content.title, text: content.text },
+    )
+  }
+
+  async function previewContent(source: Parameters<typeof pagePreview>[0], raw: RawPage): Promise<string> {
+    const evidence = await options.onRead?.(raw)
+    const preview = pagePreview(source, evidence ?? undefined)
+    await evidence?.savePreview?.(preview.truncated)
+    return preview.json
   }
 }
 
