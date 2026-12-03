@@ -31,7 +31,7 @@ export class OpenAICompatibleLlm implements Llm {
     this.baseUrl = (options.baseUrl ?? 'https://api.deepseek.com/v1').replace(/\/$/, '')
     this.model = options.model ?? 'deepseek-chat'
     this.timeoutMs = options.timeoutMs ?? 60_000
-    this.maxTokens = options.maxTokens ?? 1500
+    this.maxTokens = options.maxTokens ?? 2500
   }
 
   async complete(input: {

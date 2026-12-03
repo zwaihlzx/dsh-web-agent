@@ -84,9 +84,9 @@ export async function runAgentTurn(
         const raw = reply.content ?? ''
         let answer = stripToolMarkup(raw)
         let truncated = reply.finishReason === 'length'
-        // One extra no-tool call can recover a gateway that answered with markup instead of text.
-        // It only runs when the step budget still has room; the last step falls back to a placeholder.
-        if (!answer && !signal.aborted && step < maxSteps && reply.finishReason !== 'length') {
+        // One extra no-tool call can recover a gateway that answered with markup instead of text,
+        // including on the final step, so the turn ends with a real answer rather than a placeholder.
+        if (!answer && !signal.aborted && reply.finishReason !== 'length') {
           // The first attempt may have left the filter mid-markup; start the retry stream clean.
           filter?.reset()
           const retry = await llm.complete({

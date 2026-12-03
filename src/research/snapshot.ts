@@ -26,6 +26,7 @@ export function snapshotFromRaw(raw: RawPage, id: string): SourceSnapshot {
     kind,
     fetchedAt: new Date().toISOString(),
     contentHash: hashFragments(kind, fragments),
+    ...(raw.rendered ? { rendered: true } : {}),
     fragments,
   }
 }

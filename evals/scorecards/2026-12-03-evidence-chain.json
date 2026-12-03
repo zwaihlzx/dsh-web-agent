@@ -1,0 +1,48 @@
+{
+  "run": "2026-12-03-152937",
+  "source": "evals/results/evidence-chain-2026-12-03-152937.json",
+  "notes": "按问题原意检查出处、数字、日期及引文能否支持结论。程序有效完成 4 题，人工判定 1 题正确、3 题部分正确。历史对照 q3-fix-2026-12-03.json 虽然两条引文都命中，但把 33.0 ± 1.0（3σ）误算成 30–36 分钟，同样不能判为正确。",
+  "verdicts": {
+    "1": "partial",
+    "3": "partial",
+    "5": "partial",
+    "6": "correct"
+  },
+  "evidence": {
+    "1": {
+      "keyFacts": [
+        "三句话是否由同一人提出",
+        "各说法的归属和原始发布证据"
+      ],
+      "source": "已读取采访转载，相关引文未通过核验。薄肌说法来自搜索摘要。",
+      "judgement": "给出了可读的最终回答，但没有核验任何一条署名引文。关于提出者的确定说法不能据此通过。"
+    },
+    "3": {
+      "keyFacts": [
+        "NASA：缩短 32 分钟，不确定度约 ±2 分钟",
+        "Thomas 等：−33.0 ± 1.0 分钟（3σ）",
+        "缩短量区间 32–34 分钟，与 NASA 的约 30–34 分钟重叠"
+      ],
+      "source": "https://www.nasa.gov/news-release/nasa-confirms-dart-mission-impact-changed-asteroids-motion-in-space/ 与 https://www.nature.com/articles/s41586-023-05805-2",
+      "judgement": "两份原始资料和主要数值正确。两处链接均缺少核验器可识别的原文标记，用户要求的可核对引文未交付。"
+    },
+    "5": {
+      "keyFacts": [
+        "2023-05-28",
+        "MU9191",
+        "实际搭载 128 名旅客"
+      ],
+      "source": "https://english.news.cn/20230528/1384f0c2f0f5460b8e96489037688078/c.html；本轮只成功读取提供近 130 名约数的中文稿。",
+      "judgement": "答案给出了已核实的约数，但遗漏精确人数，并从已读材料不足推断公开报道没有确切数字。新华社英文原稿明确有精确值。"
+    },
+    "6": {
+      "keyFacts": [
+        "截至本轮运行时，NASA 年度新闻稿索引首篇为 CRS-25",
+        "2026-11-29",
+        "RELEASE 26-099"
+      ],
+      "source": "https://www.nasa.gov/2026-news-releases/ 与 https://www.nasa.gov/news-release/nasa-science-cargo-launch-aboard-northrop-grumman-crs-25/",
+      "judgement": "原稿的标题、发布时间、稿号和已匹配的正文引文与答案一致。主文也说明了最新判断的检索范围。"
+    }
+  }
+}

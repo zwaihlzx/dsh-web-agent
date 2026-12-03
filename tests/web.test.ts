@@ -71,9 +71,17 @@ test('链接过多时先保留正文并丢弃链接，返回标记而不死循�
   assert.equal(result.text, '正文'.repeat(100))
 })
 
+test('正文超过 6000 字符但未超字节上限时，6000 之后的关键段落不丢失', () => {
+  const marker = '关键段落在这后面 7443'
+  const output = pageJson({ url: pageUrl, title: '', text: 'x'.repeat(8000) + marker })
+  const result = JSON.parse(output)
+  assert.match(result.text, /关键段落在这后面 7443/)
+  assert.equal(result.truncated, false)
+})
+
 test('PDF 页码只包含实际返回正文的页面，包括 JSON 大小限制后的结果', () => {
   const header = (page: number) => `[PDF 第 ${page} 页]\n`
-  for (const text of ['长'.repeat(6000 - header(1).length - 2 - header(2).length), '\u0001'.repeat(3000)]) {
+  for (const text of ['长'.repeat(13000 - header(1).length - 2 - header(2).length), '\u0001'.repeat(3000)]) {
     const output = pageJson({ url: pageUrl, title: '', pages: [{ page: 1, text }, { page: 2, text: '后续内容' }] })
     assert(output.length <= 12_000)
     const result = JSON.parse(output)
@@ -224,6 +232,89 @@ test('搜索取回八条再去重到三条，缓存命中不重复请求也不�
   assert.equal(await search.execute({ query: ' 甲 ' }, context()), raw)
   assert.equal(calls, 1)
   await search.execute({ query: '乙' }, context())
+})
+
+test('搜索支持 timeRange，透传 time_range 并按时间条件区分缓存', async () => {
+  const calls: { timeRange?: string }[] = []
+  const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async (_url, init) => {
+    calls.push({ timeRange: JSON.parse(String(init?.body)).time_range as string | undefined })
+    return Response.json({ results: [{ title: '近', url: pageUrl, content: '近期资料' }] })
+  } })
+  const raw = await search.execute({ query: '发射', timeRange: 'year' }, context())
+  assert.equal(JSON.parse(raw).timeRange, 'year')
+  assert.equal(calls[0].timeRange, 'year')
+  assert.equal(await search.execute({ query: '发射', timeRange: 'year' }, context()), raw)
+  assert.equal(calls.length, 1)
+  await search.execute({ query: '发射', timeRange: 'month' }, context())
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].timeRange, 'month')
+  await assert.rejects(search.execute({ query: '发射', timeRange: 'decade' }, context()), /day\/week\/month\/year/)
+})
+
+test('渲染兜底：静态连接失败时仅试点域名触发，且每实例最多一次', async () => {
+  let renders = 0
+  const renderFetch: typeof fetch = async (url) => {
+    renders++
+    assert.equal(url, 'https://r.jina.ai/https://example.com/a')
+    return new Response('Title: 渲染标题\nURL Source: https://example.com/a\n\nMarkdown Content:\n渲染出的正文。')
+  }
+  const [, fetchPage] = createWebTools({
+    apiKey: 'fixture',
+    readPage: (url: string) => url.endsWith('/robots.txt')
+      ? Promise.resolve({ url, status: 404, contentType: '', text: '' })
+      : Promise.reject(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })),
+    renderer: { allowHosts: ['example.com'], fetch: renderFetch },
+  })
+  const context = { signal: new AbortController().signal }
+  const result = JSON.parse(await fetchPage.execute({ url: 'https://example.com/a' }, context))
+  assert.equal(result.rendered, true)
+  assert.equal(result.title, '渲染标题')
+  assert.match(result.text, /渲染出的正文/)
+  assert.equal(renders, 1)
+  await assert.rejects(fetchPage.execute({ url: 'https://example.com/b' }, context), (error: unknown) => (error as { code?: string }).code === 'read_failed')
+  assert.equal(renders, 1)
+})
+
+test('渲染兜底不用于非试点域名', async () => {
+  let renders = 0
+  const [, fetchPage] = createWebTools({
+    apiKey: 'fixture',
+    readPage: (url: string) => url.endsWith('/robots.txt')
+      ? Promise.resolve({ url, status: 404, contentType: '', text: '' })
+      : Promise.reject(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' })),
+    renderer: { allowHosts: ['other.com'], fetch: async () => { renders++; return new Response('x') } },
+  })
+  await assert.rejects(fetchPage.execute({ url: 'https://example.com/a' }, context()), (error: unknown) => (error as { code?: string }).code === 'read_failed')
+  assert.equal(renders, 0)
+})
+
+test('渲染兜底在静态正文为空时补出正文', async () => {
+  const [, fetchPage] = createWebTools({
+    apiKey: 'fixture',
+    readPage: (url: string) => url.endsWith('/robots.txt')
+      ? Promise.resolve({ url, status: 404, contentType: '', text: '' })
+      : Promise.resolve({ url, status: 200, contentType: 'text/html', text: '<title>壳</title><script>var x=1;</script>' }),
+    renderer: { allowHosts: ['example.com'], fetch: async () => new Response('Title: 真实标题\nURL Source: https://example.com/a\n\nMarkdown Content:\n真实正文。') },
+  })
+  const result = JSON.parse(await fetchPage.execute({ url: 'https://example.com/a' }, context()))
+  assert.equal(result.rendered, true)
+  assert.match(result.text, /真实正文/)
+})
+
+test('渲染结果来源与已检查地址不一致时不保存证据', async () => {
+  let saved = false
+  const [, fetchPage] = createWebTools({
+    apiKey: 'fixture',
+    readPage: async url => url.endsWith('/robots.txt')
+      ? { url, status: 404, contentType: '', text: '' }
+      : { url, status: 200, contentType: 'text/html', text: '<title>壳</title>' },
+    renderer: { allowHosts: ['example.com'], fetch: async () => new Response(
+      'Title: 其他资料\nURL Source: https://example.com/other\n\nMarkdown Content:\n其他正文。\nURL Source: https://example.com/a',
+    ) },
+    onRead() { saved = true },
+  })
+  await assert.rejects(fetchPage.execute({ url: 'https://example.com/a' }, context()), /没有可读取的静态正文/)
+  assert.equal(saved, false)
 })
 
 test('搜索按状态码分类错误，5xx 重试一次后恢复', async () => {

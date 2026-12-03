@@ -4,13 +4,14 @@ import { applyPlugins, createScope } from '../src/core/index.ts'
 import { webPlugin } from '../src/web/plugin.ts'
 import { WEB_PROMPT } from '../src/web/prompt.ts'
 
-test('web 插件注册搜索、抓取两个工具和一段网页提示', () => {
+test('web 插件注册搜索、抓取两个工具，以及日期与网页两段提示', () => {
   const scope = createScope({})
   const uninstall = applyPlugins([webPlugin({ apiKey: 'test-key' })], scope)
 
   assert.deepEqual(scope.tools().map(tool => tool.name), ['web_search', 'web_fetch'])
-  assert.deepEqual(scope.sections().map(section => section.name), ['web'])
-  assert.equal(scope.sections()[0]?.text, WEB_PROMPT)
+  assert.deepEqual(scope.sections().map(section => section.name), ['now', 'web'])
+  assert.match(scope.sections()[0]?.text ?? '', /当前日期（北京时间）/)
+  assert.equal(scope.sections()[1]?.text, WEB_PROMPT)
 
   uninstall()
 
@@ -30,11 +31,21 @@ test('网页问答提示要求按需补查并简短作答', () => {
   assert.match(WEB_PROMPT, /再用商品\/品牌关键词补查/)
   assert.match(WEB_PROMPT, /每轮最多搜索 4 次、尝试读取 5 次/)
   assert.match(WEB_PROMPT, /来源冲突时，追查原始出处或找独立来源/)
+  assert.match(WEB_PROMPT, /用 web_search 的 timeRange 限定结果/)
   assert.match(WEB_PROMPT, /先选最符合用户所问类别、且有来源直接支持的一种/)
   assert.match(WEB_PROMPT, /每项关键事实紧跟一个已读来源和一段逐字引文/)
+  assert.match(WEB_PROMPT, /把目标页面的直达链接作为首行答案/)
+  assert.match(WEB_PROMPT, /匹配的标题和发布者指向目标地址.*仅据搜索摘要.*无需读取正文/)
+  assert.match(WEB_PROMPT, /未找到可确认的直达链接.*把搜索页作为备选/)
   assert.match(WEB_PROMPT, /首句直接给结论；有外部依据时紧跟来源/)
   assert.match(WEB_PROMPT, /只回答所问的项目和时间点/)
   assert.match(WEB_PROMPT, /不扩展未问的背景或时间线/)
   assert.match(WEB_PROMPT, /简单问题通常用 2–4 句话/)
   assert.match(WEB_PROMPT, /仅据搜索摘要/)
+})
+
+test('数值回答先给正文支持的精度，并按来源给出的误差幅度计算区间', () => {
+  assert.match(WEB_PROMPT, /正文只支持约数或范围，首句先给正文支持的约数或范围/)
+  assert.match(WEB_PROMPT, /仅有搜索摘要时，首句明确说明正文未核实/)
+  assert.match(WEB_PROMPT, /中心值直接加减所报告的误差幅度一次/)
 })

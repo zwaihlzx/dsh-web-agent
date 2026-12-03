@@ -292,6 +292,50 @@ test('第 6 题证据区只展示已读原文，无法定位的传播平台不�
   assert.deepEqual(view.messages.at(-1)?.evidence, result.evidence)
 })
 
+test('链接与引文之间夹日期说明时仍能定位引文并保留说明', () => {
+  const url = 'https://example.org/release'
+  const session = new Session()
+  const quote = 'shortened the orbit by 32 minutes'
+  const call = { id: 'read', name: 'web_fetch', arguments: { url } }
+  session.append({ type: 'turn/start', turnId: 't', input: '问' })
+  session.append({ type: 'tool/start', turnId: 't', step: 1, call })
+  session.append({ type: 'tool/end', turnId: 't', step: 1, call,
+    output: JSON.stringify({ url, title: '公告', text: `据报，${quote}。` }) })
+  const answer = `[公告](${url})（2022 年 10 月 11 日，RELEASE 22-105）〔原文：${quote}〕`
+  session.append({ type: 'turn/end', turnId: 't', output: answer, answerFormat: quotedAnswerFormat })
+  const result = inspectAnswerEvidence(answer, session.snapshot())
+  assert.deepEqual(result.quoteChecks.map(item => item.status), ['matched'])
+  assert.equal(result.answer, `[公告](${url})（2022 年 10 月 11 日，RELEASE 22-105）`)
+  assert.deepEqual(result.evidence, [{ label: '公告', url, quote }])
+})
+
+test('同一公告更新后可引用两次阅读，引文汇总拒绝跨版本拼接', () => {
+  const url = 'https://example.org/notice'
+  const session = new Session()
+  const read = (turnId: string, text: string) => {
+    const call = { id: 'read', name: 'web_fetch', arguments: { url } }
+    session.append({ type: 'turn/start', turnId, input: '读公告' })
+    session.append({ type: 'tool/start', turnId, step: 1, call })
+    session.append({ type: 'tool/end', turnId, step: 1, call, output: pageJson({ url, title: '公告', text }) })
+  }
+  read('old', '第一版报名截止于 6 月 1 日。')
+  session.append({ type: 'turn/end', turnId: 'old', output: '已读取旧版' })
+  read('new', '第二版报名截止于 6 月 8 日。')
+  const answer = [
+    `[旧版](${url})〔原文：第一版报名截止于 6 月 1 日。〕`,
+    `[新版](${url})〔原文：第二版报名截止于 6 月 8 日。〕`,
+    `[拼接](${url})〔原文：6 月 1 日……6 月 8 日〕`,
+  ].join('\n')
+  const result = inspectAnswerEvidence(answer, session.snapshot())
+  assert.deepEqual(result.quoteChecks.map(item => item.status), ['matched', 'matched', 'not_found'])
+  assert.deepEqual(result.evidence.map(item => [item.quote, item.earlier ?? false]), [
+    ['第一版报名截止于 6 月 1 日。', true],
+    ['第二版报名截止于 6 月 8 日。', false],
+  ])
+  assert.match(result.answer, /拼接（引文未核实）/)
+  assert.match(formatCitationAudit(result.citationAudit), /已读 2 条，仅摘要 0 条，未通过 1 条/)
+})
+
 test('引文用省略号连接非连续片段时，逐个片段逐字定位', () => {
   const url = 'https://example.org/bulletin'
   const session = new Session()
@@ -355,4 +399,22 @@ test('PDF 引文只能在实际引用的页内匹配，省略页码时按原文�
   const result = inspectAnswerEvidence(answer, session.snapshot())
   assert.equal(result.answer, `错页（引文未核实）和[匹配](${url}#page=2)`)
   assert.deepEqual(result.evidence, [{ label: '匹配', url: `${url}#page=2`, quote: '第二份证据' }])
+})
+
+test('同址 PDF 重新读取后，旧页可引用但新版文字仍受页码限制', () => {
+  const url = 'https://example.org/rules.pdf'
+  const session = new Session()
+  const read = (turnId: string, page: number, text: string) => {
+    const call = { id: 'read', name: 'web_fetch', arguments: { url } }
+    session.append({ type: 'turn/start', turnId, input: '查规章' })
+    session.append({ type: 'tool/start', turnId, step: 1, call })
+    session.append({ type: 'tool/end', turnId, step: 1, call,
+      output: pageJson({ url, title: '规章', pages: [{ page, text }] }) })
+  }
+  read('old', 4, '旧版材料。')
+  session.append({ type: 'turn/end', turnId: 'old', output: '已读取旧版' })
+  read('new', 2, '新版材料。')
+  const result = inspectAnswerEvidence(`[旧版](${url}#page=4)〔原文：旧版材料。〕 [错页](${url}#page=4)〔原文：新版材料。〕`, session.snapshot())
+  assert.deepEqual(result.quoteChecks.map(item => item.status), ['matched', 'not_found'])
+  assert.equal(result.evidence[0]?.url, `${url}#page=4`)
 })

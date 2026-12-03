@@ -14,3 +14,8 @@ test('严格引文匹配统一全角字符和弯引号', () => {
   const src = '标志着中国空间站“T”字基本构型组装完成。'
   assert.equal(strictQuoteMatchesIn(src, '标志着中国空间站"T"字基本构型组装完成'), true)
 })
+
+test('严格引文容忍单位符号旁的空白差异，如 3 σ 与 3σ', () => {
+  const src = 'the period change to be −33.0 ± 1.0 (3 σ ) min.'
+  assert.equal(strictQuoteMatchesIn(src, 'to be −33.0 ± 1.0 (3σ) min.'), true)
+})

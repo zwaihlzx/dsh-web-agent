@@ -10,7 +10,7 @@ import { appendSessionEvent, createSessionRecord, loadSessionRecord, lockSession
 import type { SessionRecord } from './core/session/store.ts'
 import { collectToolTraces, type ToolTrace } from './core/session/trace.ts'
 import { loadCliConfig, terminalText, TerminalSession, withTruncationNotice } from './cli.ts'
-import { auditAnswerCitations, formatAnswerEvidence, formatCitationAudit, inspectAnswerEvidence } from './local-session-view.ts'
+import { formatAnswerEvidence, formatCitationAudit, inspectAnswerEvidence } from './local-session-view.ts'
 import { browseToolTrace } from './trace-browser.ts'
 import { crawlPlugin } from './web/crawl/plugin.ts'
 import { crawlsDirectory } from './web/crawl/store.ts'
@@ -19,6 +19,7 @@ import type { WebPluginOptions } from './web/plugin.ts'
 
 const traceDetailLimit = 4_000
 const traceStatuses = { running: '进行中', done: '已完成', error: '失败' } as const
+const chatHelp = '/help 查看帮助。/trace 查看工具调用。/trace 编号 查看调用详情。/exit 退出。\n生成中 Ctrl+C 取消本轮，空闲时 Ctrl+C 退出。Ctrl+D 结束输入。'
 
 function clipTraceDetail(text: string): string {
   return text.length > traceDetailLimit
@@ -95,7 +96,7 @@ export async function chat(
   }
   let reader = openInput()
   process.on('SIGINT', interrupt)
-  output.write('多轮聊天：/trace 查看工具调用；/trace 编号 查看详情；/exit 退出。\n生成中 Ctrl+C 取消本轮，空闲时 Ctrl+C 退出。\n')
+  output.write(`多轮聊天：${chatHelp}\n`)
   if (tracePath) output.write(`会话文件：${terminalText(tracePath)}\n`)
   reader.readline.prompt()
   try {
@@ -126,6 +127,11 @@ export async function chat(
         if (!reader.closed) reader.readline.prompt()
         continue
       }
+      if (/^\/[a-z][a-z0-9_-]*(?:\s|$)/i.test(question)) {
+        output.write(question === '/help' ? `${chatHelp}\n` : '错误：无效聊天命令。输入 /help 查看用法。\n')
+        if (!reader.closed) reader.readline.prompt()
+        continue
+      }
       if (question.length > 2000) {
         output.write('错误：问题不能超过 2000 字符。\n')
         if (!reader.closed) reader.readline.prompt()
@@ -145,7 +151,7 @@ export async function chat(
         })
         const raw = await agent.run(question, controller.signal)
         const result = inspectAnswerEvidence(raw, session.snapshot())
-        const audit = formatCitationAudit(auditAnswerCitations(raw, result.citations))
+        const audit = formatCitationAudit(result.citationAudit)
         const answer = withTruncationNotice(result.answer, session)
         const display = [answer, formatAnswerEvidence(result.evidence)].filter(Boolean).join('\n\n')
         output.write(`助手：${terminalText(display)}\n`)
@@ -168,7 +174,7 @@ export async function chat(
 
 export async function main(args = process.argv.slice(2)): Promise<void> {
   if (args.includes('--help') || args.includes('-h')) {
-    console.log('用法：npm run chat\n恢复：npm run chat -- --resume <会话ID>\n需要 DEEPSEEK_API_KEY、DEEPSEEK_MODEL、TAVILY_API_KEY，可用 .env 配置。\n每轮最多搜索 4 次、读取 5 次、模型 8 步（最后一步只作答），总时限 120 秒。\n/trace 浏览本次会话的工具调用；/trace 编号 直接查看参数、结果或错误。\n/exit 退出；生成中 Ctrl+C 取消本轮；空闲时 Ctrl+C 退出；Ctrl+D 结束输入。')
+    console.log(`用法：npm run chat\n恢复：npm run chat -- --resume <会话ID>\n需要 DEEPSEEK_API_KEY、DEEPSEEK_MODEL、TAVILY_API_KEY，可用 .env 配置。\n每轮最多搜索 4 次、读取 5 次、模型 8 步（最后一步只作答），总时限 120 秒。\n${chatHelp}`)
     return
   }
   let resumeId: string | undefined

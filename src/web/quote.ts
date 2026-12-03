@@ -9,6 +9,7 @@ function normalizeGlyphs(value: string): string {
 function normalizeStrictQuote(value: string): string {
   return normalizeGlyphs(value.normalize('NFC'))
     .replace(/(?<=\p{Script=Han})\s+|\s+(?=\p{Script=Han})/gu, '')
+    .replace(/(?<=\p{Script=Greek})\s+|\s+(?=\p{Script=Greek})/gu, '')
     .replace(/\s+/g, ' ')
     .trim()
 }

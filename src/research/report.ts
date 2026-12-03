@@ -52,8 +52,8 @@ export function renderReport(
   for (const source of snapshots) {
     const label = link(plain(source.title || source.url), source.url)
     const hash = source.contentHash.slice(0, 12)
-    lines.push('- ' + plain(source.id) + ' ' + label + ' · ' + source.kind + ' · ' + source.fragments.length +
-      ' 个片段 · sha256 ' + hash + (source.previewTruncated ? ' · 模型预览已截断' : ''))
+    lines.push('- ' + plain(source.id) + ' ' + label + ' · 读取于 ' + plain(source.fetchedAt) + ' · ' + source.kind + ' · ' + source.fragments.length +
+      ' 个片段 · sha256 ' + hash + (source.rendered ? ' · 渲染取得' : '') + (source.previewTruncated ? ' · 模型预览已截断' : ''))
   }
   return lines.join('\n') + '\n'
 }

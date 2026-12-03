@@ -60,6 +60,8 @@ const auditLabels = {
   error: '读取失败',
   unknown: '出处未核实',
   page_invalid: '页码未核实',
+  quote_missing: '缺少原文引文',
+  quote_not_found: '原文引文未匹配',
 }
 const reasonCounts = {}
 const problems = []

@@ -11,8 +11,8 @@ import {
 
 export const quotedAnswerFormat = 'source-quotes-v1'
 
-type EvidenceBlock = { text: string; page?: number }
-export type AnswerEvidence = { label: string; url: string; quote: string }
+type EvidenceBlock = { text: string; page?: number; earlier?: true }
+export type AnswerEvidence = { label: string; url: string; quote: string; earlier?: true }
 type QuoteCheck = { url: string; status: 'matched' | 'missing' | 'not_found' }
 
 type Source = {
@@ -214,8 +214,13 @@ function turnCitations(current: readonly ToolTrace[], earlier: readonly ToolTrac
   const aliases = confirmedRedirects([...earlier, ...current])
   const citations = new Map(collectSources(current, aliases).map(source => [source.url, citation(source, false, includeSnippet)]))
   for (const source of collectSources(earlier, aliases)) {
-    if (source.status === 'read' && citations.get(source.url)?.status !== 'read') {
+    if (source.status !== 'read') continue
+    const active = citations.get(source.url)
+    if (active?.status !== 'read') {
       citations.set(source.url, citation(source, true, includeSnippet))
+    } else {
+      if (source.pages?.length) active.pages = [...new Set([...source.pages, ...active.pages ?? []])].sort((a, b) => a - b)
+      if (source.aliases?.length) active.aliases = [...new Set([...source.aliases, ...active.aliases ?? []])]
     }
   }
   return [...citations.values()]
@@ -246,17 +251,19 @@ export function citationSnapshot(events: readonly SessionEvent[]): AnswerCitatio
   return turnCitations(current, earlier, true)
 }
 
-function evidenceBlocks(traces: readonly ToolTrace[]) {
+function evidenceBlocks(traces: readonly ToolTrace[], currentTurn: string | undefined) {
   const sources = new Map<string, EvidenceBlock[]>()
   const paragraphs = (text: string) => text.split(/\n{2,}/).map(text => ({ text }))
-  function add(value: unknown, blocks: EvidenceBlock[]) {
+  function add(value: unknown, blocks: EvidenceBlock[], earlier: boolean) {
     try {
       const url = publicUrl(value)
       url.hash = ''
-      sources.set(url.href, [...sources.get(url.href) ?? [], ...blocks])
+      const reads = earlier ? blocks.map(block => ({ ...block, earlier: true as const })) : blocks
+      sources.set(url.href, [...sources.get(url.href) ?? [], ...reads])
     } catch { /* Ignore malformed historical tool output. */ }
   }
-  for (const trace of traces) {
+  for (const trace of traces.toReversed()) {
+    const earlier = trace.turnId !== currentTurn
     const fetched = fetchResult(trace)
     if (fetched) {
       const text = fetched.text as string
@@ -271,29 +278,32 @@ function evidenceBlocks(traces: readonly ToolTrace[]) {
           }
         }
       }
-      add(fetched.url, blocks)
+      add(fetched.url, blocks, earlier)
     }
     if (trace.status !== 'done' || trace.call.name !== 'crawl_query' || !trace.output) continue
     try {
       const result = JSON.parse(trace.output)
       if (!Array.isArray(result?.sources)) continue
       for (const source of result.sources) {
-        if (typeof source?.text === 'string') add(source.url, paragraphs(source.text))
+        if (typeof source?.text === 'string') add(source.url, paragraphs(source.text), earlier)
       }
     } catch { /* Older crawl traces may contain display text only. */ }
   }
   return sources
 }
 
-function verifyQuote(href: string, quote: string, sources: ReadonlyMap<string, EvidenceBlock[]>): string | undefined {
+function verifyQuote(href: string, quote: string, sources: ReadonlyMap<string, EvidenceBlock[]>) {
   const url = new URL(href)
   const page = /^#page=([1-9]\d*)$/i.exec(url.hash)?.[1]
   url.hash = ''
-  const block = sources.get(url.href)?.find(item => (!page || item.page === Number(page)) && strictQuoteMatchesIn(item.text, quote))
-  if (block) return block.page ? `${url.href}#page=${block.page}` : href
+  const blocks = sources.get(url.href) ?? []
+  const block = blocks.find(item => (!page || item.page === Number(page)) && strictQuoteMatchesIn(item.text, quote))
+  if (!block) return
+  const earlier = block.earlier && blocks.some(item => !item.earlier) ? true as const : undefined
+  return { href: block.page ? `${url.href}#page=${block.page}` : href, earlier }
 }
 
-export type CitationAuditStatus = 'read' | 'snippet' | 'snippet-unlabeled' | 'error' | 'unknown' | 'page_invalid'
+export type CitationAuditStatus = 'read' | 'snippet' | 'snippet-unlabeled' | 'error' | 'unknown' | 'page_invalid' | 'quote_missing' | 'quote_not_found'
 
 export interface CitationAuditEntry {
   label: string
@@ -302,6 +312,7 @@ export interface CitationAuditEntry {
 }
 
 const quoteMarker = /^[ \t]*〔原文[：:]([^\r\n〕]*)(〕|(?=\r?\n|$))/
+const leadingNote = /^[ \t]*(?:（[^）\n]*）|\([^)\n]*\))[ \t]*/
 const citationToken = new RegExp([
   '`([^`\\n]+)`',
   '(\\[)?\\[([^\\]\\n]+)\\]\\((https?://[^\\s)]+)\\)(\\])?',
@@ -330,6 +341,16 @@ function hasSnippetRecord(value: string, citations: readonly AnswerCitation[]): 
   } catch { return false }
 }
 
+function citationStatus(
+  resolved: ReturnType<typeof resolveCitation>, marked: boolean, value: string, citations: readonly AnswerCitation[],
+): CitationAuditStatus {
+  if (resolved.href && resolved.note !== '仅摘要') return 'read'
+  if (resolved.href) return marked ? 'snippet' : 'snippet-unlabeled'
+  if (resolved.note === '页码未核实') return 'page_invalid'
+  if (resolved.note === '读取失败') return marked && hasSnippetRecord(value, citations) ? 'snippet' : 'error'
+  return 'unknown'
+}
+
 /**
  * Check every link in an answer against the recorded reads.
  * A snippet only counts as labelled evidence when the exact marker follows that citation,
@@ -350,16 +371,7 @@ export function auditAnswerCitations(answer: string, citations: readonly AnswerC
     const marked = markerLength > 0
     offset = end + markerLength
     offset += quoteMarker.exec(answer.slice(offset))?.[0].length ?? 0
-    const status: CitationAuditStatus = resolved.href
-      ? resolved.note === '仅摘要'
-        ? marked ? 'snippet' : 'snippet-unlabeled'
-        : 'read'
-      : resolved.note === '页码未核实'
-        ? 'page_invalid'
-        : resolved.note === '读取失败'
-          ? marked && hasSnippetRecord(value, citations) ? 'snippet' : 'error'
-          : 'unknown'
-    entries.push({ label: resolved.label, url: value, status })
+    entries.push({ label: resolved.label, url: value, status: citationStatus(resolved, marked, value, citations) })
   }
   return entries
 }
@@ -377,6 +389,7 @@ function rewriteCitations(answer: string, citations: readonly AnswerCitation[], 
   let offset = 0
   const evidence: AnswerEvidence[] = []
   const quoteChecks: QuoteCheck[] = []
+  const citationAudit: CitationAuditEntry[] = []
   for (const match of answer.matchAll(citationToken)) {
     const [token, code, open, label, link, close, bracketed, bare] = match
     if (code) continue
@@ -388,21 +401,27 @@ function rewriteCitations(answer: string, citations: readonly AnswerCitation[], 
     const resolved = resolveCitation(value, label, citations)
     const sourceLabel = resolved.label || label || value
     output += answer.slice(offset, index)
-    offset = end + snippetMarkerLengthAt(answer, end)
-    const marker = quotePolicy ? quoteMarker.exec(answer.slice(offset)) : null
-    offset += marker?.[0].length ?? 0
+    const snippetLength = snippetMarkerLengthAt(answer, end)
+    const audit = { label: sourceLabel, url: value, status: citationStatus(resolved, snippetLength > 0, value, citations) }
+    citationAudit.push(audit)
+    offset = end + snippetLength
+    const leading = quotePolicy ? leadingNote.exec(answer.slice(offset))?.[0] ?? '' : ''
+    const marker = quotePolicy ? quoteMarker.exec(answer.slice(offset + leading.length)) : null
+    offset += leading.length + (marker?.[0].length ?? 0)
     if (resolved.href && resolved.note !== '仅摘要' && quotePolicy && (quotePolicy.required || marker)) {
       const quote = marker?.[2] === '〕' ? marker[1].trim() : ''
-      const href = quote && link ? verifyQuote(resolved.href, quote, quotePolicy.sources) : undefined
-      quoteChecks.push({ url: resolved.href, status: href ? 'matched' : marker ? 'not_found' : 'missing' })
-      if (!href) {
-        output += `${withNote(sourceLabel, '引文未核实')}${tail}`
+      const verified = quote && link ? verifyQuote(resolved.href, quote, quotePolicy.sources) : undefined
+      quoteChecks.push({ url: resolved.href, status: verified ? 'matched' : marker ? 'not_found' : 'missing' })
+      if (!verified) {
+        audit.status = marker ? 'quote_not_found' : 'quote_missing'
+        output += `${withNote(sourceLabel, '引文未核实')}${leading}${tail}`
         continue
       }
+      const { href, earlier } = verified
       if (!evidence.some(item => item.url === href && item.quote === quote)) {
-        evidence.push({ label: sourceLabel, url: href, quote })
+        evidence.push({ label: sourceLabel, url: href, quote, ...(earlier ? { earlier } : {}) })
       }
-      output += `[${sourceLabel}](${href})${tail}`
+      output += `[${sourceLabel}](${href})${leading}${tail}`
       continue
     }
     if (resolved.href) {
@@ -419,7 +438,7 @@ function rewriteCitations(answer: string, citations: readonly AnswerCitation[], 
     const base = note === '页码未核实' ? cleanPageLabel(label || sourceLabel, value) : sourceLabel
     output += `${withNote(base, note)}${tail}`
   }
-  return { answer: output + answer.slice(offset), evidence, quoteChecks }
+  return { answer: output + answer.slice(offset), evidence, quoteChecks, citationAudit }
 }
 
 export function enforceCitationLabels(answer: string, citations: readonly AnswerCitation[]): string {
@@ -429,7 +448,7 @@ export function enforceCitationLabels(answer: string, citations: readonly Answer
 function inspectTurnAnswer(answer: string, current: readonly ToolTrace[], earlier: readonly ToolTrace[], required: boolean) {
   const citations = turnCitations(current, earlier, true)
   const quotePolicy = required || answer.includes('〔原文')
-    ? { sources: new Map([...evidenceBlocks(earlier), ...evidenceBlocks(current)]), required }
+    ? { sources: evidenceBlocks([...earlier, ...current], current[0]?.turnId), required }
     : undefined
   return { ...rewriteCitations(answer, citations, quotePolicy), citations }
 }
@@ -442,7 +461,9 @@ export function inspectAnswerEvidence(answer: string, events: readonly SessionEv
 export function formatAnswerEvidence(evidence: readonly AnswerEvidence[]): string {
   if (!evidence.length) return ''
   const escape = (text: string) => text.replace(/[\\`*_[\]<>~]/g, '\\$&')
-  return ['### 原文证据', '', ...evidence.map(item => `- [${escape(item.label)}](<${item.url}>)\n  > ${escape(item.quote)}`)].join('\n')
+  return ['### 原文证据', '', ...evidence.map(item =>
+    `- [${escape(item.label)}](<${item.url}>)${item.earlier ? '（此前读取）' : ''}\n  > ${escape(item.quote)}`,
+  )].join('\n')
 }
 
 const auditLabels: Record<CitationAuditStatus, string> = {  read: '已读',
@@ -451,6 +472,8 @@ const auditLabels: Record<CitationAuditStatus, string> = {  read: '已读',
   error: '读取失败',
   unknown: '出处未核实',
   page_invalid: '页码未核实',
+  quote_missing: '缺少原文引文',
+  quote_not_found: '原文引文未匹配',
 }
 
 export function formatCitationAudit(entries: readonly CitationAuditEntry[]): string {

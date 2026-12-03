@@ -27,8 +27,8 @@ test('web_fetch 在截断前通过 onRead 回调完整正文', async () => {
   assert.ok(seen[0].text.length > 6000) // 未被 pageJson 截断
 })
 
-test('研究读取可见超出普通读取字符上限的编号原文', async () => {
-  const raw = '前言'.repeat(4500) + '\n\n关键正文。'
+test('研究读取以编号片段保留关键正文，普通读取对超长页截断', async () => {
+  const raw = '关键正文。\n\n' + '前言'.repeat(7000)
   const options = {
     apiKey: 'fixture',
     readPage: async (url: string) => url.endsWith('/robots.txt')
@@ -48,7 +48,8 @@ test('研究读取可见超出普通读取字符上限的编号原文', async ()
   const normalResult = JSON.parse(await ordinary.execute(args, context))
   const researchResult = JSON.parse(await research.execute(args, context))
   assert.equal(normalResult.truncated, true)
-  assert.match(researchResult.text, /\[片段 2\]\n关键正文/)
+  assert.match(researchResult.text, /\[片段 1\]\n关键正文/)
+  assert.match(researchResult.text, /\[片段 2\]/)
 })
 
 test('模型收到错引反馈后修正结论，简报可离线重建', async () => {
@@ -106,6 +107,93 @@ test('模型收到错引反馈后修正结论，简报可离线重建', async ()
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('同址公告保留正文变更，连续相同的版本复用快照', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'rr-versions-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const url = 'https://example.com/notice'
+  const versions = ['旧版公告。', '新版公告。', '新版公告。', '旧版公告。']
+  let reads = 0
+  const run = await runResearch({ id: 'notice', question: '比较公告版本', searchLimit: 0, readLimit: versions.length }, {
+    root, apiKey: 'fixture',
+    readPage: async address => address.endsWith('/robots.txt')
+      ? { url: address, status: 404, contentType: '', text: '' }
+      : { url: address, status: 200, contentType: 'text/plain', text: versions[reads++] },
+    llm: { async complete({ messages }) {
+      const results = messages.filter(message => message.role === 'tool')
+      if (!results.length) return { toolCalls: versions.map((_, index) => ({
+        id: `read-${index}`, name: 'web_fetch', arguments: { url },
+      })) }
+      if (results.length === versions.length) {
+        const reads = results.map(result => JSON.parse(result.content))
+        assert.deepEqual(reads.map(read => read.sourceId), ['s1', 's2', 's2', 's3'])
+        assert.deepEqual(reads.map(read => read.text), versions.map(text => `[片段 1]\n${text}`))
+        return { toolCalls: [{ id: 'claim', name: 'submit_claim', arguments: {
+          statement: '同一公告曾出现两种正文',
+          citations: [{ sourceId: 's1', location: 1, quote: versions[0] }, { sourceId: 's2', location: 1, quote: versions[1] }],
+        } }] }
+      }
+      return { content: '两版均可核对。' }
+    } },
+  })
+  const snapshots = await createLedger(root).loadSnapshots('notice', run.id)
+  assert.deepEqual(snapshots.map(snapshot => snapshot.fragments[0].text), [versions[0], versions[1], versions[3]])
+  const reportPath = join(root, 'notice', 'runs', run.id, 'report.md')
+  const report = await readFile(reportPath, 'utf8')
+  assert.match(report, /s1 片段 1.*旧版公告。.*引文已匹配/)
+  assert.match(report, /s2 片段 1.*新版公告。.*引文已匹配/)
+  assert.match(report, /s2 .*读取于 \d{4}-\d{2}-\d{2}T/)
+  const cli = fileURLToPath(new URL('../src/research-cli.ts', import.meta.url))
+  execFileSync(process.execPath, [cli, 'verify', '--task', 'notice', '--run', run.id, '--root', root], {
+    env: {}, stdio: 'pipe',
+  })
+  assert.equal(await readFile(reportPath, 'utf8'), report)
+})
+
+test('研究渲染正文生成 sourceId，保存完整快照并离线重建报告', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'rr-render-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const url = 'https://example.com/notice'
+  const quote = '报名截止于 6 月 8 日。'
+  const run = await runResearch({ id: 'rendered-notice', question: '报名截止日？', searchLimit: 0, readLimit: 1 }, {
+    root, apiKey: 'fixture',
+    readPage: async address => address.endsWith('/robots.txt')
+      ? { url: address, status: 404, contentType: '', text: '' }
+      : { url: address, status: 200, contentType: 'text/html', text: '<title>壳</title>' },
+    renderer: { allowHosts: ['example.com'], fetch: async () => new Response(
+      `Title: 报名公告\nURL Source: ${url}\n\nMarkdown Content:\n${quote}\n\n${'背景'.repeat(7000)}完整快照尾部`,
+    ) },
+    llm: { async complete({ messages }) {
+      const results = messages.filter(message => message.role === 'tool')
+      if (!results.length) return { toolCalls: [{ id: 'read', name: 'web_fetch', arguments: { url } }] }
+      if (results.length === 1) {
+        const result = JSON.parse(results[0].content)
+        assert.equal(result.sourceId, 's1')
+        assert.equal(result.rendered, true)
+        assert.equal(result.truncated, true)
+        assert.doesNotMatch(result.text, /完整快照尾部/)
+        return { toolCalls: [{ id: 'claim', name: 'submit_claim', arguments: {
+          statement: quote, citations: [{ sourceId: result.sourceId, location: 1, quote }],
+        } }] }
+      }
+      return { content: quote }
+    } },
+  })
+  assert.equal(run.status, 'done')
+  const [snapshot] = await createLedger(root).loadSnapshots(run.taskId, run.id)
+  assert.equal(snapshot.rendered, true)
+  assert.equal(snapshot.url, url)
+  assert.match(snapshot.fragments.at(-1)!.text, /完整快照尾部$/)
+  const reportPath = join(root, run.taskId, 'runs', run.id, 'report.md')
+  const report = await readFile(reportPath, 'utf8')
+  assert.match(report, /引文已匹配/)
+  assert.match(report, /渲染取得/)
+  const cli = fileURLToPath(new URL('../src/research-cli.ts', import.meta.url))
+  execFileSync(process.execPath, [cli, 'verify', '--task', run.taskId, '--run', run.id, '--root', root], {
+    env: {}, stdio: 'pipe',
+  })
+  assert.equal(await readFile(reportPath, 'utf8'), report)
 })
 
 test('submit_claim 工具把结构化结论收集到回调', async () => {

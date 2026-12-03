@@ -70,6 +70,7 @@ export async function runResearch(input: ResearchTask, options: {
   readPage?: WebPluginOptions['readPage']
   searchFetch?: WebPluginOptions['searchFetch']
   readPdf?: WebPluginOptions['readPdf']
+  renderer?: WebPluginOptions['renderer']
   signal?: AbortSignal
 }): Promise<ResearchRun> {
   const task = validateResearchTask(input)
@@ -96,11 +97,17 @@ export async function runResearch(input: ResearchTask, options: {
         readPage: options.readPage,
         searchFetch: options.searchFetch,
         readPdf: options.readPdf,
+        renderer: options.renderer,
         limits: { search: searchLimit, read: readLimit },
         allowHosts: task.siteAllowlist,
         onRead(raw) {
-          const existing = [...snapshots.values()].find(s => s.url === raw.url)
-          const snapshot = existing ?? snapshotFromRaw(raw, 's' + (snapshots.size + 1))
+          const latest = [...snapshots.values()].findLast(s => s.url === raw.url)
+          const incoming = snapshotFromRaw(raw, 's' + (snapshots.size + 1))
+          const sameRead = latest?.contentHash === incoming.contentHash && latest.rendered === incoming.rendered &&
+            latest.fragments.length === incoming.fragments.length &&
+            latest.fragments.every(({ text, index }, i) =>
+              text === incoming.fragments[i]?.text && index === incoming.fragments[i]?.index)
+          const snapshot = sameRead ? latest : incoming
           return {
             sourceId: snapshot.id, fragments: snapshot.fragments,
             async savePreview(truncated) {

@@ -112,7 +112,7 @@ export interface ReadEvidence {
   fragments: readonly { index: number; text: string }[]
 }
 
-type PageContent = { url: string; requestedUrl?: string; title: string } & (
+type PageContent = { url: string; requestedUrl?: string; title: string; rendered?: true } & (
   { text: string; links?: readonly PageLink[] } | { pages: readonly PdfPage[] }
 )
 
@@ -121,7 +121,7 @@ export function pageJson(source: PageContent, evidence?: ReadEvidence): string {
 }
 
 export function pagePreview(source: PageContent, evidence?: ReadEvidence): { json: string; truncated: boolean } {
-  const { url, requestedUrl, title } = source
+  const { url, requestedUrl, title, rendered } = source
   const pageRanges: { page: number; start: number; end: number }[] = []
   let fullText = ''
   if ('pages' in source) {
@@ -138,7 +138,7 @@ export function pagePreview(source: PageContent, evidence?: ReadEvidence): { jso
   }
   const linkList = 'links' in source ? source.links : undefined
   const serialize = (text: string, links: typeof linkList) => JSON.stringify({
-    url, requestedUrl, title, text,
+    url, requestedUrl, title, text, rendered,
     ...(evidence ? { sourceId: evidence.sourceId } : {}),
     ...(links?.length ? { links } : {}),
     ...('pages' in source ? {
@@ -152,7 +152,7 @@ export function pagePreview(source: PageContent, evidence?: ReadEvidence): { jso
   })
   let links = linkList
   const outputLimit = evidence ? 20_000 : 12_000
-  let text = fullText.slice(0, evidence ? 12_000 : 6_000)
+  let text = fullText.slice(0, 12_000)
   // Keep a small body reserve: if links alone squeeze it out, drop links first instead of text.
   const reserve = Math.min(1000, fullText.length)
   if (links?.length && serialize(fullText.slice(0, reserve), links).length > outputLimit) links = undefined

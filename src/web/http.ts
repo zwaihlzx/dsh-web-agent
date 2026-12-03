@@ -171,11 +171,15 @@ async function resolvePublicDns(hostname: string, signal: AbortSignal) {
 }
 
 export async function readJsonResponse(response: Response, maxBytes = 1_000_000): Promise<unknown> {
+  return JSON.parse(await readTextResponse(response, maxBytes, '搜索'))
+}
+
+export async function readTextResponse(response: Response, maxBytes: number, label: string): Promise<string> {
   if (!response.ok) {
     await response.body?.cancel()
-    throw new Error(`搜索请求失败：HTTP ${response.status}`)
+    throw new Error(`${label}请求失败：HTTP ${response.status}`)
   }
-  if (!response.body) throw new Error('搜索返回空响应')
+  if (!response.body) throw new Error(`${label}返回空响应`)
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
   let size = 0
@@ -184,9 +188,9 @@ export async function readJsonResponse(response: Response, maxBytes = 1_000_000)
       const { done, value } = await reader.read()
       if (done) break
       size += value.length
-      if (size > maxBytes) throw new Error('搜索响应超过大小限制')
+      if (size > maxBytes) throw new Error(`${label}响应超过大小限制`)
       chunks.push(value)
     }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    return Buffer.concat(chunks).toString('utf8')
   } finally { await reader.cancel() }
 }

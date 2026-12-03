@@ -44,7 +44,7 @@ async function main(): Promise<void> {
     process.once('SIGINT', interrupt)
     try {
       const run = await runResearch(task, {
-        llm, apiKey: webOptions.apiKey, root, model: process.env.DEEPSEEK_MODEL?.trim(),
+        llm, apiKey: webOptions.apiKey, renderer: webOptions.renderer, root, model: process.env.DEEPSEEK_MODEL?.trim(),
         signal: controller.signal,
       })
       console.log('运行 ' + run.id)

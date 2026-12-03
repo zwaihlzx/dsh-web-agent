@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
 import { Agent, OpenAICompatibleLlm, Session } from './core/index.ts'
 import type { SessionEvent, SessionEventPayload } from './core/types.ts'
-import { auditAnswerCitations, formatAnswerEvidence, formatCitationAudit, inspectAnswerEvidence } from './local-session-view.ts'
+import { formatAnswerEvidence, formatCitationAudit, inspectAnswerEvidence } from './local-session-view.ts'
 import { webPlugin } from './web/plugin.ts'
 
 export function terminalText(text: string): string {
@@ -45,6 +45,7 @@ export function loadCliConfig() {
     throw new Error('模型 API 地址须为 HTTPS 或本机 Agent2API 地址，且不能带凭据、查询参数或片段')
   }
 
+  const renderHosts = (process.env.DSH_RENDER_HOSTS ?? '').split(',').map(value => value.trim()).filter(Boolean)
   return {
     llm: new OpenAICompatibleLlm({
       apiKey: process.env.DEEPSEEK_API_KEY!.trim(),
@@ -52,7 +53,10 @@ export function loadCliConfig() {
       baseUrl: baseUrl.href,
       timeoutMs: 30_000,
     }),
-    webOptions: { apiKey: process.env.TAVILY_API_KEY!.trim() },
+    webOptions: {
+      apiKey: process.env.TAVILY_API_KEY!.trim(),
+      ...(renderHosts.length ? { renderer: { allowHosts: renderHosts } } : {}),
+    },
   }
 }
 
@@ -91,10 +95,10 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     try {
       const raw = await agent.run(question, controller.signal)
       const result = inspectAnswerEvidence(raw, agent.session.snapshot())
-      const audit = auditAnswerCitations(raw, result.citations)
+      const audit = formatCitationAudit(result.citationAudit)
       const answer = withTruncationNotice(result.answer, agent.session)
       console.log(terminalText([answer, formatAnswerEvidence(result.evidence)].filter(Boolean).join('\n\n')))
-      if (audit.length) console.error(terminalText(formatCitationAudit(audit)))
+      if (audit) console.error(terminalText(audit))
     } finally {
       agent.dispose()
     }

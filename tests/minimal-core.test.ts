@@ -167,6 +167,22 @@ test('最后一步告知模型工具已用尽，并清洗残留的工具调用�
   assert.match(systemPrompts[1], /^系统提示\n\n本轮工具调用额度已用尽/)
 })
 
+test('最后一步返回工具标记时，额外一次无工具调用恢复成文字回答', async () => {
+  let calls = 0
+  const markup = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="web_search">\n<｜｜DSML｜｜ parameter name="query" string="true">x</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'
+  const llm: Llm = {
+    async complete() {
+      calls++
+      if (calls === 1) return { toolCalls: [{ id: 'echo-1', name: 'echo', arguments: {} }] }
+      if (calls === 2) return { content: markup }
+      return { content: '没有可确认的原始出处。' }
+    },
+  }
+  const echo = { name: 'echo', description: '回显', parameters: { type: 'object' as const, properties: {} }, async execute() { return 'ok' } }
+  const agent = new Agent({ llm, tools: [echo], maxSteps: 2 })
+  assert.equal(await agent.run('问'), '没有可确认的原始出处。')
+})
+
 test('混在回答里的工具调用标记被移除，正文保留', () => {
   assert.equal(stripToolMarkup('结论如下。\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="x">'), '结论如下。')
   assert.equal(stripToolMarkup('<tool_calls>[{"name":"x"}]</tool_calls>\n答案。'), '答案。')
@@ -404,7 +420,7 @@ test('模型因长度截断时保留已生成内容并在 turn/end 标记，不�
     const agent = new Agent({ llm, tools: [] })
     const output = await agent.run('写长回答')
     assert.equal(output, '结论见 [WebAIM](https://webaim.org/techniques/')
-    assert.equal(bodies[0].max_tokens, 1500)
+    assert.equal(bodies[0].max_tokens, 2500)
     assert.deepEqual(agent.session.snapshot().at(-1)?.payload, { type: 'turn/end', turnId: (agent.session.snapshot().at(-1)?.payload as { turnId: string }).turnId, output, truncated: true })
     assert.match(withTruncationNotice(output, agent.session), /回答未写完/)
 

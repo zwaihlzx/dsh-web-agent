@@ -80,6 +80,7 @@ const options = parseArgs(process.argv.slice(2))
 const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
 const model = process.env.DEEPSEEK_MODEL?.trim()
 const tavilyKey = process.env.TAVILY_API_KEY?.trim()
+const renderHosts = (process.env.DSH_RENDER_HOSTS ?? '').split(',').map(value => value.trim()).filter(Boolean)
 if (!apiKey || !model || !tavilyKey) {
   throw new Error('缺少 DEEPSEEK_API_KEY、DEEPSEEK_MODEL 或 TAVILY_API_KEY；请按 .env.example 配置后重试')
 }
@@ -219,7 +220,7 @@ for (const [index, { id, question }] of selected.entries()) {
       },
     },
     plugins: [
-      webPlugin({ apiKey: tavilyKey }),
+      webPlugin({ apiKey: tavilyKey, ...(renderHosts.length ? { renderer: { allowHosts: renderHosts } } : {}) }),
       crawlPlugin({ directory: options.crawlDir, structured: true }),
     ],
     session,
@@ -240,7 +241,7 @@ for (const [index, { id, question }] of selected.entries()) {
   }
   const rawAnswer = answer
   const inspected = inspectAnswerEvidence(answer, session.snapshot())
-  const citationAudit = auditAnswerCitations(answer, inspected.citations)
+  const citationAudit = inspected.citationAudit
   const citationDowngrades = citationAudit.filter(item => item.status !== 'read' && item.status !== 'snippet')
   answer = inspected.answer
   const citationAuditFinal = auditAnswerCitations(answer, inspected.citations)

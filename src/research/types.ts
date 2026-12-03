@@ -2,6 +2,7 @@ export interface RawPage {
   url: string
   title: string
   text: string
+  rendered?: true
   pdf?: { pages: { page: number; text: string }[] }
 }
 
@@ -15,6 +16,7 @@ export interface SourceSnapshot {
   fetchedAt: string
   publishedAt?: string
   contentHash: string
+  rendered?: true
   previewTruncated?: boolean
   fragments: SourceFragment[]
 }

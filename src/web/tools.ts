@@ -3,7 +3,7 @@ import type { RawPage } from '../research/types.ts'
 import { ToolExecutionError } from '../core/tools/execution-error.ts'
 import { extractPage, pagePreview, robotsAllows, type ReadEvidence } from './content.ts'
 import { extractPdf } from './pdf.ts'
-import { publicUrl, readJsonResponse, readPublicPage, type PageResponse } from './http.ts'
+import { publicUrl, readJsonResponse, readPublicPage, readTextResponse, type PageResponse } from './http.ts'
 import { dedupeResults, searchCandidateHint, type SearchResult } from './search-results.ts'
 
 export const webLimits = { search: 4, read: 5 } as const
@@ -26,6 +26,7 @@ export function createWebTools(options: {
   onRead?: (raw: RawPage) => void | EvidenceRead | Promise<void | EvidenceRead>
   limits?: { search: number; read: number }
   allowHosts?: string[]
+  renderer?: { allowHosts: string[]; fetch?: typeof fetch; timeoutMs?: number }
 }): AgentTool[] {
   const searchFetch = options.searchFetch ?? fetch
   const readPage = options.readPage ?? readPublicPage
@@ -40,23 +41,30 @@ export function createWebTools(options: {
   const robotsTimeout = Math.min(5_000, readTimeout)
   let searches = 0
   let pages = 0
+  const renderer = options.renderer
+  let renderUsed = false
   return [{
     name: 'web_search',
-    description: `搜索公开网页，返回最多三条标题、链接和摘要。摘要不代表已读取正文。每轮最多进行 ${limits.search} 次实际搜索；额度用完后不要再调用此工具。`,
-    parameters: { type: 'object', properties: { query: { type: 'string', description: '具体的搜索关键词' } }, required: ['query'], additionalProperties: false },
+    description: `搜索公开网页，返回最多三条标题、链接和摘要。摘要不代表已读取正文。每轮最多进行 ${limits.search} 次实际搜索；额度用完后不要再调用此工具。问题带明确时间范围或需要最新资料时，用 timeRange 限定结果。`,
+    parameters: { type: 'object', properties: { query: { type: 'string', description: '具体的搜索关键词' }, timeRange: { type: 'string', enum: ['day', 'week', 'month', 'year'], description: '可选，限定结果时间范围：day=近一天、week=近一周、month=近一月、year=近一年。问题带明确时间范围或需要最新资料时使用。' } }, required: ['query'], additionalProperties: false },
     async execute(args, context) {
       if (typeof args.query !== 'string' || !args.query.trim() || args.query.length > 500) {
         throw new Error('query 必须是 1–500 字符的非空字符串')
       }
       if (!options.apiKey.trim()) throw new Error('缺少 TAVILY_API_KEY')
       const query = args.query.trim()
-      const cached = searchCache.get(query)
+      const timeRange = args.timeRange as string | undefined
+      if (timeRange !== undefined && !['day', 'week', 'month', 'year'].includes(timeRange)) {
+        throw new Error('timeRange 必须是 day/week/month/year 之一')
+      }
+      const cacheKey = `${timeRange ?? ''}\u0000${query}`
+      const cached = searchCache.get(cacheKey)
       if (cached && Date.now() - cached.at < searchCacheTtlMs) return cached.value
       context.signal.throwIfAborted()
       if (searches >= limits.search) throw new ToolExecutionError('search_limit', `搜索次数已达上限 ${limits.search}`)
       searches++
       options.onAttempt?.('search')
-      const data = await requestSearch(query, context.signal) as { results?: unknown }
+      const data = await requestSearch(query, context.signal, timeRange) as { results?: unknown }
       if (!data || !Array.isArray(data.results)) throw new Error('搜索响应缺少 results 数组')
       const candidates: SearchResult[] = []
       for (const item of data.results.slice(0, searchRequestLimit)) {
@@ -69,12 +77,13 @@ export function createWebTools(options: {
       }
       const value = JSON.stringify({
         query,
+        ...(timeRange ? { timeRange } : {}),
         results: dedupeResults(candidates, searchResultLimit).map((result) => {
           const hint = searchCandidateHint(result.url)
           return hint ? { ...result, hint } : result
         }),
       })
-      searchCache.set(query, { at: Date.now(), value })
+      searchCache.set(cacheKey, { at: Date.now(), value })
       return value
     },
   }, {
@@ -105,7 +114,7 @@ export function createWebTools(options: {
     },
   }]
 
-  async function requestSearch(query: string, signal: AbortSignal): Promise<unknown> {
+  async function requestSearch(query: string, signal: AbortSignal, timeRange?: string): Promise<unknown> {
     const combined = AbortSignal.any([signal, AbortSignal.timeout(searchTimeoutMs)])
     const body = JSON.stringify({
       query,
@@ -114,6 +123,7 @@ export function createWebTools(options: {
       include_answer: false,
       include_raw_content: false,
       auto_parameters: false,
+      ...(timeRange ? { time_range: timeRange } : {}),
     })
     const send = () => searchFetch('https://api.tavily.com/search', {
       method: 'POST', redirect: 'error',
@@ -145,6 +155,32 @@ export function createWebTools(options: {
       throw new ToolExecutionError('search_unavailable', `搜索服务不可用（HTTP ${response.status}）`)
     }
     return await readJsonResponse(response)
+  }
+
+  async function renderFallback(target: URL, requestedUrl: string | undefined, signal: AbortSignal): Promise<string | undefined> {
+    if (!renderer || renderUsed || !hostInAllowlist(target.hostname, renderer.allowHosts)) return undefined
+    renderUsed = true
+    const timeout = AbortSignal.timeout(renderer.timeoutMs ?? readTimeout)
+    const combined = AbortSignal.any([signal, timeout])
+    let raw: RawPage
+    try {
+      const response = await (renderer.fetch ?? fetch)(`https://r.jina.ai/${target.href}`, {
+        headers: { Accept: 'text/markdown' }, redirect: 'error', signal: combined,
+      })
+      const markdown = await readTextResponse(response, 1_000_000, '渲染')
+      const marker = /^Markdown Content:[ \t]*\r?$/m.exec(markdown)
+      if (!marker) return undefined
+      const header = markdown.slice(0, marker.index)
+      const source = /^URL Source:[ \t]*([^\r\n]+)/m.exec(header)?.[1].trim()
+      const text = markdown.slice(marker.index + marker[0].length).trim()
+      if (!text || !source || publicUrl(source, false).href !== target.href) return undefined
+      const title = (/^Title:[ \t]*([^\r\n]*)/m.exec(header)?.[1] ?? '').trim().slice(0, 200)
+      raw = { url: target.href, title, text, rendered: true }
+    } catch (error) {
+      signal.throwIfAborted()
+      return undefined
+    }
+    return previewContent({ ...raw, requestedUrl }, raw)
   }
 
   async function readWithRetry(href: string, signal: AbortSignal): Promise<PageResponse> {
@@ -223,6 +259,8 @@ export function createWebTools(options: {
         }
         if (error instanceof ToolExecutionError || signal.aborted) throw error
         if (isConnectionError(error)) {
+          const rendered = await renderFallback(target, target.href === url.href ? undefined : url.href, signal)
+          if (rendered) return rendered
           throw new ToolExecutionError('read_failed',
             `连接失败：${error instanceof Error ? error.message : String(error)}`)
         }
@@ -267,7 +305,11 @@ export function createWebTools(options: {
       throw new ToolExecutionError('unsupported_content_type', '只支持 HTML 或纯文本网页')
     }
     const content = /^text\/plain\b/i.test(page.contentType) ? { title: '', text: page.text.trim() } : extractPage(page.text, page.url)
-    if (!content.text) throw new ToolExecutionError('no_static_text', '网页没有可读取的静态正文')
+    if (!content.text) {
+      const rendered = await renderFallback(publicUrl(page.url), requested.requestedUrl, signal)
+      if (rendered) return rendered
+      throw new ToolExecutionError('no_static_text', '网页没有可读取的静态正文')
+    }
     return previewContent(
       { url: page.url, ...requested, ...content },
       { url: page.url, title: content.title, text: content.text },
@@ -280,6 +322,10 @@ export function createWebTools(options: {
     await evidence?.savePreview?.(preview.truncated)
     return preview.json
   }
+}
+
+function hostInAllowlist(host: string, allowHosts: string[]): boolean {
+  return allowHosts.some(entry => host === entry || host.endsWith(`.${entry}`))
 }
 
 const networkErrorCodes = ['ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH']

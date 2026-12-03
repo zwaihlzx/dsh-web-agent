@@ -63,6 +63,23 @@ test('空行、超长输入和 /exit 不调用模型，回答清除终端控制�
   assert.doesNotMatch(out.text(), /\x1b|\x07/)
 })
 
+test('聊天帮助和无效命令在本地处理，路径开头的问题仍可提问', async () => {
+  const out = capture()
+  const queries: string[] = []
+  const question = '/Users/example/project 是什么目录？'
+  await chat({
+    llm: { async complete({ messages }) {
+      queries.push(messages.at(-1)?.content ?? '')
+      return { content: '已回答' }
+    } },
+    webOptions: { apiKey: 'fixture' },
+  }, Readable.from([`/help\n/hepl\n/trcae 1\n/exit now\n${question}\n/exit\n不会执行\n`]), out.output)
+  assert.deepEqual(queries, [question])
+  assert.match(out.text(), /你：\/help 查看帮助/)
+  assert.equal(out.text().match(/无效聊天命令/g)?.length, 3)
+  assert.match(out.text(), /助手：已回答/)
+})
+
 test('聊天单轮超时或模型失败后仍可继续，EOF 正常结束', async () => {
   let calls = 0
   const out = capture()
@@ -218,6 +235,7 @@ const env = { ...process.env, DEEPSEEK_API_KEY: 'fixture', DEEPSEEK_MODEL: 'fixt
 test('聊天帮助和缺少配置无需联网', () => {
   const help = execFileSync(process.execPath, [cli, '--help'], { encoding: 'utf8' })
   assert.match(help, /每轮最多搜索 4 次/)
+  assert.match(help, /\/help 查看帮助/)
   assert.match(help, /\/trace 编号/)
   assert.match(help, /--resume <会话ID>/)
   assert.throws(() => execFileSync(process.execPath, [cli], { env: { ...env, DEEPSEEK_API_KEY: '' }, stdio: 'pipe' }),
