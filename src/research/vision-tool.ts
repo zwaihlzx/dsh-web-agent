@@ -78,10 +78,17 @@ export function createReadImageTool(inputs: ReadImageInputs): AgentTool {
         for (const { candidate } of pageCandidates.slice(0, take)) selected.push({ snapshot, candidate })
         perPage.set(snapshot.id, take)
       }
-      const results: {
-        id: string; pageUrl: string; imageUrl: string; mediaType: string; sha256: string
-        observed: boolean; observation?: string; error?: string
-      }[] = []
+      interface ImageToolResult {
+        id: string
+        pageUrl: string
+        imageUrl: string
+        mediaType: string
+        sha256: string
+        observed: boolean
+        observation?: string
+        error?: string
+      }
+      const results: ImageToolResult[] = []
       let anyObserved = false
       for (const { snapshot, candidate } of selected) {
         const id = 'e' + (++evidenceCounter)
