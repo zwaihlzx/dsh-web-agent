@@ -56,6 +56,10 @@ test('图像引文：文件齐全 → 完整性通过；缺失/哈希不符 → 
   }
   const ok = await verifyClaimsAsync([claim], new Map(), new Map([['e1', evidence]]), async () => bytes)
   assert.equal(ok[0].citations[0].status, 'image_verified')
+  const wrongObservation = { ...evidence, observation: '图中日期 2027-03-01' }
+  const wrongQuote = await verifyClaimsAsync([claim], new Map(), new Map([['e1', wrongObservation]]), async () => bytes)
+  assert.equal(wrongQuote[0].citations[0].status, 'not_found')
+  assert.match(wrongQuote[0].citations[0].reason ?? '', /e1/)
   const missing = await verifyClaimsAsync([claim], new Map(), new Map([['e1', evidence]]), async () => {
     const error = new Error('ENOENT') as NodeJS.ErrnoException
     error.code = 'ENOENT'

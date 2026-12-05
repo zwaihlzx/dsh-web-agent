@@ -165,11 +165,14 @@ export async function readPublicPage(value: string, signal: AbortSignal, allowFa
 }
 
 /** 下载公开图片字节：DNS 固定 + 仅 jpeg/png/webp/gif + 大小限制 + 至多 3 跳跟随。 */
-export async function readPublicImage(value: string, signal: AbortSignal, maxBytes = 5_000_000): Promise<ImageResponse> {
-  const first = publicUrl(value)
-  let target = first
+export async function readPublicImage(
+  value: string, signal: AbortSignal, beforeRequest?: (target: URL) => Promise<void>,
+): Promise<ImageResponse> {
+  const maxBytes = 5_000_000
+  let target = publicUrl(value)
   for (let hop = 0; ; hop++) {
     signal.throwIfAborted()
+    await beforeRequest?.(target)
     const hostname = target.hostname.replace(/^\[|\]$/g, '')
     const address = await resolvePublicHost(hostname, signal, allowsFakeIp(), process.env.DSH_ALLOW_LOOPBACK === '1')
     const response = await new Promise<{ status: number; contentType: string; location?: string; bytes: Buffer }>((resolve, reject) => {
@@ -182,10 +185,15 @@ export async function readPublicImage(value: string, signal: AbortSignal, maxByt
       } satisfies RequestOptions & { autoSelectFamily: false }
       const request = (target.protocol === 'https:' ? httpsRequest : httpRequest)(target, requestOptions, (incoming) => {
         const status = incoming.statusCode ?? 0
-        const contentType = incoming.headers['content-type'] ?? ''
+        const contentType = (incoming.headers['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase()
         if (status >= 300 && status < 400 && incoming.headers.location) {
           incoming.destroy()
           resolve({ status, contentType, location: incoming.headers.location, bytes: Buffer.alloc(0) })
+          return
+        }
+        if (status < 200 || status >= 300) {
+          incoming.destroy()
+          reject(new ToolExecutionError('http_error', '图片请求失败：HTTP ' + status))
           return
         }
         if (!/^image\/(?:jpeg|png|webp|gif)\b/i.test(contentType)) {

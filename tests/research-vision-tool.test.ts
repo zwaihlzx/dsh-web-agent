@@ -152,3 +152,32 @@ test('相关性排序优先 alt 命中问题关键词的图片，每页最多 3 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('坏图片不中断剩余候选，重复调用不刷新单页预算', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'vt-'))
+  try {
+    const ledger = createLedger(root)
+    const task = { id: 't1', question: '报名时间', searchLimit: 0, readLimit: 1 }
+    const run = await ledger.startRun(task.id, { task })
+    const imgs = ['blocked', 'ok', 'extra'].map((name, i) => ({ id: 'i' + (i + 1), url: 'https://a/' + name + '.png' }))
+    const tool = createReadImageTool({
+      snapshots: new Map([['s1', snap('s1', imgs)]]),
+      task, ledger, taskId: task.id, runId: run.id,
+      plan: { budgetPerPage: 2 },
+      vision: { observe: async () => ({ text: '报名时间在图上', model: 'mock' }) },
+      images: {
+        fetch: async (url) => {
+          if (url === imgs[0].url) throw new ToolExecutionError('image_fetch_failed', '图片无法读取')
+          return { bytes, mediaType: 'image/png', finalUrl: 'https://a/final.png' }
+        },
+      },
+    })
+    const context = { signal: new AbortController().signal }
+    const first = JSON.parse(await tool.execute({}, context))
+    assert.equal(first.failures[0].imageUrl, imgs[0].url)
+    assert.equal(first.images[0].imageUrl, 'https://a/final.png')
+    assert.deepEqual(JSON.parse(await tool.execute({}, context)).images, [])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

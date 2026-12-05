@@ -105,12 +105,12 @@ export function renderReport(
   return lines.join('\n') + '\n'
 }
 
-export async function writeRunReport(ledger: Ledger, run: ResearchRun): Promise<void> {
+export async function writeRunReport(ledger: Ledger, run: ResearchRun): Promise<VerifiedClaim[]> {
   const { taskId, id } = run
   const task = run.task ?? await ledger.loadTask(taskId)
   const snapshots = await ledger.loadSnapshots(taskId, id)
   const byId = new Map(snapshots.map(snapshot => [snapshot.id, snapshot]))
-  const imageEvidence = await ledger.loadImageEvidence(taskId, id).catch(() => [])
+  const imageEvidence = await ledger.loadImageEvidence(taskId, id)
   const claims = await verifyClaimsAsync(
     await ledger.loadClaims(taskId, id),
     byId,
@@ -118,4 +118,5 @@ export async function writeRunReport(ledger: Ledger, run: ResearchRun): Promise<
     file => ledger.loadImageFile(taskId, id, file),
   )
   await ledger.saveReport(taskId, id, renderReport(run, task, snapshots, claims, imageEvidence))
+  return claims
 }

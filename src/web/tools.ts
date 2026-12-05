@@ -23,6 +23,7 @@ export function createWebTools(options: {
   readPdf?: typeof extractPdf
   readTimeoutMs?: number
   onAttempt?: (kind: keyof typeof webLimits) => void
+  hasImageCandidates?: (html: string, url: string) => boolean
   onRead?: (raw: RawPage) => void | EvidenceRead | Promise<void | EvidenceRead>
   limits?: { search: number; read: number }
   allowHosts?: string[]
@@ -305,7 +306,7 @@ export function createWebTools(options: {
       throw new ToolExecutionError('unsupported_content_type', '只支持 HTML 或纯文本网页')
     }
     const content = /^text\/plain\b/i.test(page.contentType) ? { title: '', text: page.text.trim() } : extractPage(page.text, page.url)
-    if (!content.text) {
+    if (!content.text && !options.hasImageCandidates?.(page.text, page.url)) {
       const rendered = await renderFallback(publicUrl(page.url), requested.requestedUrl, signal)
       if (rendered) return rendered
       throw new ToolExecutionError('no_static_text', '网页没有可读取的静态正文')

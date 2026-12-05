@@ -63,6 +63,10 @@ export async function verifyClaimsAsync(
           citations.push({ ...base, status: 'image_corrupt', reason: `图片文件与账本哈希不符（证据 ${evidence.id} 已损坏）` })
           continue
         }
+        if (!strictQuoteMatchesIn(evidence.observation ?? '', ref.quote)) {
+          citations.push({ ...base, status: 'not_found', reason: '图像观察中找不到此引文（证据 ' + evidence.id + '）' })
+          continue
+        }
         citations.push({ ...base, status: 'image_verified' })
         continue
       }

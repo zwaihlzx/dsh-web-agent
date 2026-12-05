@@ -6,7 +6,6 @@ import { diffRuns } from './research/diff.ts'
 import { createLedger } from './research/ledger.ts'
 import { writeRunReport } from './research/report.ts'
 import { runResearch, validateResearchTask } from './research/runner.ts'
-import { verifyClaimsAsync } from './research/verify.ts'
 import { createOpenAiVision, compileMockVision } from './research/vision.ts'
 
 const usage = [
@@ -83,26 +82,13 @@ async function main(): Promise<void> {
   if (command === 'verify') {
     const run = await ledger.loadRun(task, values.run as string)
     if (run.status !== 'done') throw new Error('只能重新核验已完成的运行：' + run.id)
-    await writeRunReport(ledger, run)
-    const images = await ledger.loadImageEvidence(task, run.id).catch(() => [])
-    if (images.length) {
-      const [snapshots, claims] = await Promise.all([
-        ledger.loadSnapshots(task, run.id),
-        ledger.loadClaims(task, run.id),
-      ])
-      const verified = await verifyClaimsAsync(
-        claims,
-        new Map(snapshots.map(snapshot => [snapshot.id, snapshot])),
-        new Map(images.map(image => [image.id, image])),
-        file => ledger.loadImageFile(task, run.id, file),
-      )
-      const broken = verified.flatMap(claim => claim.citations
-        .filter(citation => citation.citationKind === 'image' && citation.status !== 'image_verified')
-        .map(citation => citation.sourceId))
-      console.log(broken.length
-        ? '图像证据 ' + images.length + ' 条，未通过完整性核验：' + [...new Set(broken)].join(', ')
-        : '图像证据 ' + images.length + ' 条，文件与哈希核验全部通过')
+    const claims = await writeRunReport(ledger, run)
+    const citations = claims.flatMap(claim => claim.citations.filter(citation => citation.citationKind === 'image'))
+    const broken = citations.filter(citation => citation.status !== 'image_verified')
+    if (broken.length) {
+      throw new Error('图像引用核验未通过：' + [...new Set(broken.map(citation => citation.reason ?? citation.sourceId))].join('；'))
     }
+    if (citations.length) console.log('图像引用 ' + citations.length + ' 条，文件、哈希与观察引文核验通过')
     return
   }
 
@@ -113,8 +99,8 @@ async function main(): Promise<void> {
   if (a.status !== 'done' || b.status !== 'done') throw new Error('compare 需要两个已完成的运行')
   const [baseline, current] = await Promise.all([ledger.loadSnapshots(task, a.id), ledger.loadSnapshots(task, b.id)])
   const [baselineImages, currentImages] = await Promise.all([
-    ledger.loadImageEvidence(task, a.id).catch(() => []),
-    ledger.loadImageEvidence(task, b.id).catch(() => []),
+    ledger.loadImageEvidence(task, a.id),
+    ledger.loadImageEvidence(task, b.id),
   ])
   const { added, changed, missing, unchanged, images } = diffRuns(baseline, current, baselineImages, currentImages)
   console.log('新增 ' + added.length + '，内容变化 ' + changed.length + '，缺失 ' + missing.length + '，未变 ' + unchanged.length)
@@ -126,7 +112,7 @@ async function main(): Promise<void> {
       const [page, image] = key.split('\u0000')
       return terminalText(image + '（页 ' + page + '）')
     }
-    console.log('图像证据：新增 ' + images.added.length + '，变化 ' + images.changed.length + '，移除 ' + images.removed.length + '，未变 ' + images.same.length)
+    console.log('图像证据：新增 ' + images.added.length + '，变化 ' + images.changed.length + '，本次未见 ' + images.removed.length + '，未变 ' + images.same.length)
     for (const key of images.added) console.log(terminalText('  +图 ' + keyLabel(key)))
     for (const key of images.changed) console.log(terminalText('  ~图 ' + keyLabel(key)))
     for (const key of images.removed) console.log(terminalText('  -图 ' + keyLabel(key)))

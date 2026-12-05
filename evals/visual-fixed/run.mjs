@@ -52,7 +52,7 @@ const scenarios = [
     images: [['/decor.png', makeBlurPng(7)], ['/poster.png', makePosterPng({ deadline: '2026-12-31' })]],
     asserts: ['answered:2026-12-31', 'evidence:2', 'imageCited', 'visionCalls:1'] },
   { id: 'wp4', type: 'web-image', answerPattern: datePattern, answer: '2026-12-31',
-    page: posterHtml({ heading: '无 alt 海报', body: '下图。', imgTag: '<img src="/poster.png">' }),
+    page: posterHtml({ heading: '', body: '', imgTag: '<img src="/poster.png">' }),
     images: [['/poster.png', makePosterPng({ deadline: '2026-12-31' })]],
     asserts: ['answered:2026-12-31', 'evidence:1', 'visionCalls:1'] },
   { id: 'wp5', type: 'web-image', answerPattern: datePattern, answer: '2026-12-31',

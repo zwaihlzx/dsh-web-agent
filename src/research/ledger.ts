@@ -104,16 +104,19 @@ export function createLedger(root: string): Ledger {
       const dir = runDir(taskId, runId)
       await writeAtom(join(dir, evidence.file), bytes)
       const manifest = join(dir, 'images', 'evidence.json')
-      const existing = await ledger.loadImageEvidence(taskId, runId).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return []
-        throw error
-      })
+      const existing = await ledger.loadImageEvidence(taskId, runId)
       const byId = new Map(existing.map(item => [item.id, item]))
       byId.set(evidence.id, evidence)
       await writeJson(manifest, [...byId.values()])
     },
     async loadImageEvidence(taskId, runId) {
-      return JSON.parse(await readFile(join(runDir(taskId, runId), 'images', 'evidence.json'), 'utf8')) as ImageEvidence[]
+      const manifest = join(runDir(taskId, runId), 'images', 'evidence.json')
+      try {
+        return JSON.parse(await readFile(manifest, 'utf8')) as ImageEvidence[]
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+        throw error
+      }
     },
     async loadImageFile(taskId, runId, file) {
       if (file.includes('..') || file.startsWith('/')) throw new Error('图像文件路径必须是运行目录内的相对路径')

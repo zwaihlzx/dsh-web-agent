@@ -10,14 +10,13 @@ export interface DemoLlmPlan {
   conflict?: boolean
 }
 
-function observationsOf(json: string): string {
+function observationsOf(json: string): { id: string; observation: string }[] {
   try {
-    const parsed = JSON.parse(json) as { images?: { observation?: string }[] }
-    if (Array.isArray(parsed.images)) {
-      return parsed.images.map(image => image.observation ?? '').filter(Boolean).join('\n')
-    }
-  } catch { /* not json */ }
-  return json
+    const parsed = JSON.parse(json) as { images?: { id: string; observation?: string }[] }
+    return (parsed.images ?? []).flatMap(image => image.observation ? [{ id: image.id, observation: image.observation }] : [])
+  } catch {
+    return []
+  }
 }
 
 export function createDemoLlm(plan: DemoLlmPlan): Llm {
@@ -67,7 +66,8 @@ export function createDemoLlm(plan: DemoLlmPlan): Llm {
       const imageOutput = toolMessageOf(messages, 'read_image')
       const claimCalls = claimCallsOf(messages)
       const fromText = match(contentOf(fetchOutput))
-      const observed = match(observationsOf(contentOf(imageOutput)))
+      const image = observationsOf(contentOf(imageOutput)).find(entry => match(entry.observation))
+      const observed = image && match(image.observation)
 
       if (plan.conflict) {
         if (fromText && claimCalls === 0 && tools.some(tool => tool.name === 'submit_claim')) {
@@ -82,7 +82,7 @@ export function createDemoLlm(plan: DemoLlmPlan): Llm {
         if (observed && claimCalls < 2 && tools.some(tool => tool.name === 'submit_claim')) {
           return build('', [{
             id: 'call-2b', name: 'submit_claim',
-            arguments: { statement: '海报显示截止日期是 ' + observed, basis: 'quoted', citations: [{ sourceId: 'e1', location: 1, quote: around(observationsOf(contentOf(imageOutput)), observed), kind: 'image' }] },
+            arguments: { statement: '海报显示截止日期是 ' + observed, basis: 'quoted', citations: [{ sourceId: image!.id, location: 1, quote: around(image!.observation, observed), kind: 'image' }] },
           }])
         }
         if (claimCalls >= 2) {
@@ -110,7 +110,7 @@ export function createDemoLlm(plan: DemoLlmPlan): Llm {
       if (observed && tools.some(tool => tool.name === 'submit_claim')) {
         return build('', [{
           id: 'call-2', name: 'submit_claim',
-          arguments: { statement: '答案是 ' + observed, basis: 'quoted', citations: [{ sourceId: 'e1', location: 1, quote: around(observationsOf(contentOf(imageOutput)), observed), kind: 'image' }] },
+          arguments: { statement: '答案是 ' + observed, basis: 'quoted', citations: [{ sourceId: image!.id, location: 1, quote: around(image!.observation, observed), kind: 'image' }] },
         }])
       }
       if (tools.some(tool => tool.name === 'read_image') && !imageOutput && plan.answerSource === 'image') {

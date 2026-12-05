@@ -8,7 +8,10 @@ function readImageCitation(input: unknown, images: ReadonlyMap<string, ImageEvid
   const { sourceId, quote } = input as Record<string, unknown>
   const evidence = typeof sourceId === 'string' ? images.get(sourceId) : undefined
   if (!evidence) throw new ToolExecutionError('invalid_claim', '请使用 read_image 返回的证据编号（如 e1）作为 sourceId')
-  if (typeof quote !== 'string' || !quote.trim()) throw new ToolExecutionError('invalid_claim', 'quote 必须是图片观察要点摘录')
+  if (evidence.visionStatus !== 'observed' || typeof quote !== 'string' ||
+    !quote.trim() || !strictQuoteMatchesIn(evidence.observation ?? '', quote)) {
+    throw new ToolExecutionError('invalid_claim', '请从 ' + evidence.id + ' 的已保存图像观察中复制连续原文')
+  }
   return { sourceId: evidence.id, location: 1, quote: quote.trim(), kind: 'image' }
 }
 function readCitation(input: unknown, snapshots: ReadonlyMap<string, SourceSnapshot>): CitationRef {
@@ -31,6 +34,40 @@ function readCitation(input: unknown, snapshots: ReadonlyMap<string, SourceSnaps
   return { sourceId: source.id, location, quote: quote.trim() }
 }
 
+function compareReportedIntervals(value: unknown): { statement: string; reasoning: string } {
+  const input = value as { unit?: unknown; measurements?: unknown } | null
+  if (typeof input?.unit !== 'string' || !input.unit.trim() || !Array.isArray(input.measurements) || input.measurements.length !== 2) {
+    throw new ToolExecutionError('invalid_claim', '区间比较需要同一单位和两组原始测量值')
+  }
+  const unit = input.unit.trim()
+  const [first, second] = input.measurements.map((measurement) => {
+    const { label, center, margin, qualifier } = (measurement ?? {}) as Record<string, unknown>
+    if (typeof label !== 'string' || !label.trim() || typeof center !== 'number' || !Number.isFinite(center) ||
+      typeof margin !== 'number' || !Number.isFinite(margin) || margin < 0 ||
+      !Number.isFinite(center - margin) || !Number.isFinite(center + margin)) {
+      throw new ToolExecutionError('invalid_claim', '每组测量需要名称、有限中心值和非负的已报告不确定度')
+    }
+    return {
+      label: label.trim(), center, margin, low: center - margin, high: center + margin,
+      qualifier: typeof qualifier === 'string' && qualifier.trim() ? '（' + qualifier.trim() + '）' : '',
+    }
+  })
+  const format = (n: number) => String(Number(n.toPrecision(12)))
+  const range = (entry: typeof first) => format(entry.low) + '–' + format(entry.high) + ' ' + unit
+  const overlaps = first.low <= second.high && second.low <= first.high
+  return {
+    statement: first.label + '的报告区间为 ' + range(first) + '，' + second.label + '为 ' + range(second) +
+      '。两个报告区间' + (overlaps ? '重叠。' : '不重叠。'),
+    reasoning: [first, second].map((entry) => {
+      const center = format(entry.center)
+      const margin = format(entry.margin)
+      return entry.label + '报告 ' + center + ' ± ' + margin + ' ' + unit + entry.qualifier +
+        '。按已报告的幅度各加减一次：' + center + ' − ' + margin + ' = ' + format(entry.low) +
+        '，' + center + ' + ' + margin + ' = ' + format(entry.high) + '，区间 ' + range(entry) + '。'
+    }).join(' ') + '按各来源报告的范围比较，不换算置信水平。',
+  }
+}
+
 export function submitClaimTool(
   snapshots: ReadonlyMap<string, SourceSnapshot>,
   onClaim: (claim: EvidenceClaim) => void,
@@ -46,8 +83,29 @@ export function submitClaimTool(
         statement: { type: 'string', description: '一条事实陈述' },
         basis: { type: 'string', enum: ['quoted', 'derived', 'deficient'], description: 'quoted=原文事实（默认）；derived=基于来源的推导；deficient=证据不足' },
         reasoning: { type: 'string', description: 'derived 必填：依次写原始数据（含数字与单位）→ 计算或比较过程 → 结果；deficient 必填：写明缺什么，如「仅搜索摘要」「正文读取失败」「正文只支持部分结论」并注明哪个来源' },
+        intervalComparison: {
+          type: 'object',
+          description: '比较两个来源报告的 ± 区间时必填；程序计算上下界和重叠。先统一单位与正负口径。',
+          properties: {
+            unit: { type: 'string' },
+            measurements: {
+              type: 'array', minItems: 2, maxItems: 2,
+              items: {
+                type: 'object',
+                properties: {
+                  label: { type: 'string' },
+                  center: { type: 'number' },
+                  margin: { type: 'number', description: '填原文 ± 后的数值；3σ 等标记仅填 qualifier' },
+                  qualifier: { type: 'string', description: '来源原有不确定度说明，如 3σ' },
+                },
+                required: ['label', 'center', 'margin'], additionalProperties: false,
+              },
+            },
+          },
+          required: ['unit', 'measurements'], additionalProperties: false,
+        },
         citations: {
-          type: 'array', minItems: 1,
+          type: 'array',
           items: {
             type: 'object',
             properties: {
@@ -64,7 +122,7 @@ export function submitClaimTool(
       required: ['statement', 'citations'],
       additionalProperties: false,
     },
-    async execute({ statement, basis, reasoning, citations }) {
+    async execute({ statement, basis, reasoning, citations, intervalComparison }) {
       if (typeof statement !== 'string' || !statement.trim()) {
         throw new ToolExecutionError('invalid_claim', '请提交一条非空事实')
       }
@@ -73,7 +131,11 @@ export function submitClaimTool(
       else if (basis === 'quoted' || basis === 'derived' || basis === 'deficient') kind = basis
       else throw new ToolExecutionError('invalid_claim', 'basis 必须是 quoted/derived/deficient')
       const notes = typeof reasoning === 'string' && reasoning.trim() ? reasoning.trim() : undefined
-      if (kind === 'derived' && !notes) {
+      if (intervalComparison !== undefined && kind !== 'derived') {
+        throw new ToolExecutionError('invalid_claim', '只有 derived 可以提供 intervalComparison')
+      }
+      const comparison = intervalComparison === undefined ? undefined : compareReportedIntervals(intervalComparison)
+      if (kind === 'derived' && !notes && !comparison) {
         throw new ToolExecutionError('invalid_claim', 'derived 结论必须用 reasoning 依次写原始数据（含单位）、计算或比较过程和结果')
       }
       if (kind === 'deficient' && !notes) {
@@ -87,11 +149,15 @@ export function submitClaimTool(
         throw new ToolExecutionError('invalid_claim', 'quoted/derived 结论需要至少一条引文')
       }
       const refs = citations.map((citation) => {
-        const { kind } = citation as { kind?: string }
+        const kind = (citation as { kind?: string } | null)?.kind
         return kind === 'image' ? readImageCitation(citation, images) : readCitation(citation, snapshots)
       })
-      onClaim({ id: `c${++count}`, statement: statement.trim(), citations: refs, basis: kind, ...(notes ? { reasoning: notes } : {}) })
-      return '已记录结论（' + kind + '）'
+      const derivedNotes = comparison?.reasoning ?? notes
+      onClaim({
+        id: `c${++count}`, statement: comparison?.statement ?? statement.trim(), citations: refs,
+        basis: kind, ...(derivedNotes ? { reasoning: derivedNotes } : {}),
+      })
+      return comparison ? '已计算并记录结论：' + comparison.statement : '已记录结论（' + kind + '）'
     },
   }
 }

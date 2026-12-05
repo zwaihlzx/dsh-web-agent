@@ -2,6 +2,7 @@
 
 > 2026-12-05 · 分支 `feat/research-workflow` · 基线 f7d8ec1 → 交付末次提交 3e43693（+ 后续文档提交）
 > 实施计划：`docs/superpowers/plans/2026-12-05-research-evidence-and-visual-forensics.md`
+> 复核、修复与补测见 [收尾验收](closeout.md)。本页测试数字为实施阶段记录。
 
 ## 1. 改动文件与入口
 
@@ -53,7 +54,7 @@ DSH_VISION_MOCK=1 DSH_VISION_MOCK_FILE=<观察表.json> npm run research -- run 
 - 改后（research-v2）：`research/results/phase1-after/<taskId>/runs/<runId>/report.md`（git 忽略）
 - 对照文档：[phase1-baseline.md](phase1-baseline.md)、[phase1-comparison.md](phase1-comparison.md)
 
-关键变化：DART 相容性推导以 derived 入简报（reasoning 保留 32±2 → 区间重叠 → 结果）；航班题精确人数不可核实以 deficient 入简报；简报新增「资料获取」小节列出全部读取成败与原因。
+关键变化：DART 推导可以离线重建；航班题的精确人数缺口以 deficient 写入简报；「资料获取」小节列出全部读取成败与原因。原交付版 DART 的区间错误见收尾验收。
 
 ## 4. 双版本图像简报与证据目录（同址换图演示）
 
@@ -77,8 +78,8 @@ DSH_VISION_MOCK=1 DSH_VISION_MOCK_FILE=<观察表.json> npm run research -- run 
 
 | 题 | 改前 | 改后 |
 | --- | --- | --- |
-| claim-attribution 说法归属 | partial | correct（薄肌=邵艾伦；大水/大睡=网友衍生，来源缺口明示） |
-| dart-period DART 数值区间 | correct（推导不进简报） | correct（derived 入简报，可离线重建） |
+| claim-attribution 说法归属 | partial | partial（简报只留下「练薄肌」归属） |
+| dart-period DART 数值区间 | 推导不进简报 | partial（可离线重建，区间有误） |
 | flight-passengers 航班人数 | correct（缺口只在回答） | correct（deficient 记录精确人数不可核实） |
 | latest-announcement 最新公告 | correct | correct |
 

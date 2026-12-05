@@ -1,5 +1,4 @@
-import { readPublicPage } from './http.ts'
-import { publicUrl } from './http.ts'
+import { publicUrl, readPublicImage, readPublicPage, type PageResponse } from './http.ts'
 import { robotsAllows } from './content.ts'
 import { ToolExecutionError } from '../core/tools/execution-error.ts'
 
@@ -79,7 +78,8 @@ export interface ImageSource {
 }
 
 export interface ImageSourceOptions {
-  readImage?: (url: string, signal: AbortSignal) => Promise<ImageBytes>
+  readImage?: (url: string, signal: AbortSignal, beforeRequest: (target: URL) => Promise<void>) => Promise<ImageBytes>
+  allowHosts?: readonly string[]
   readPage?: typeof readPublicPage
   robotsTtlMs?: number
   timeoutMs?: number
@@ -90,44 +90,52 @@ export interface ImageSourceOptions {
  * 域名策略（同源 / CDN 白名单）在候选发现层 extractPageImages 与调用方按页面 URL 执行。
  */
 export function createImageSource(options: ImageSourceOptions): ImageSource {
-  const readImage = options.readImage ?? (async (url: string, signal: AbortSignal): Promise<ImageBytes> => {
-    const { readPublicImage } = await import('./http.ts')
-    const response = await readPublicImage(url, signal)
+  const readImage = options.readImage ?? (async (url, signal, beforeRequest) => {
+    const response = await readPublicImage(url, signal, beforeRequest)
     return { bytes: response.bytes, mediaType: response.contentType, finalUrl: response.url }
   })
   const readPage = options.readPage ?? readPublicPage
   const robotsTtlMs = options.robotsTtlMs ?? 5 * 60_000
   const timeoutMs = options.timeoutMs ?? 10_000
-  const robotsCache = new Map<string, { at: number; allowed: boolean }>()
+  const robotsCache = new Map<string, { at: number; page: PageResponse }>()
+
+  async function checkRobots(target: URL, signal: AbortSignal) {
+    const cached = robotsCache.get(target.origin)
+    let page = cached && Date.now() - cached.at <= robotsTtlMs ? cached.page : undefined
+    if (!page) {
+      let robotsUrl = new URL('/robots.txt', target)
+      for (let hop = 0; ; hop++) {
+        page = await readPage(robotsUrl.href, signal)
+        if (page.status < 300 || page.status >= 400 || page.url === robotsUrl.href || hop >= 3) break
+        robotsUrl = publicUrl(page.url)
+      }
+      if (page.status !== 200 && (page.status < 400 || page.status >= 500)) {
+        throw new ToolExecutionError('image_blocked', 'robots.txt 无法确认访问规则，停止下载图片：' + target.href)
+      }
+      robotsCache.set(target.origin, { at: Date.now(), page })
+    }
+    if (page.status === 200 && !robotsAllows(page.text, target)) {
+      throw new ToolExecutionError('image_blocked', 'robots.txt 禁止抓取该图片：' + target.href)
+    }
+  }
+
   return {
     async fetch(value, signal) {
       const target = publicUrl(value)
-      const cached = robotsCache.get(target.origin)
-      let robotsAllowed = cached?.allowed
-      if (!cached || Date.now() - cached.at > robotsTtlMs) {
-        let allowed = true
-        try {
-          const robots = await readPage(new URL('/robots.txt', target).href, signal)
-          allowed = robots.status === 200 ? robotsAllows(robots.text, target) : true
-        } catch {
-          signal.throwIfAborted()
-          throw new ToolExecutionError('image_blocked', 'robots.txt 无法确认访问规则，停止下载图片：' + target.href)
-        }
-        robotsCache.set(target.origin, { at: Date.now(), allowed })
-        robotsAllowed = allowed
-      }
-      if (!robotsAllowed) {
-        throw new ToolExecutionError('image_blocked', 'robots.txt 禁止抓取该图片：' + target.href)
-      }
-      signal.throwIfAborted()
       const combined = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
       try {
-        return await readImage(target.href, combined)
+        await checkRobots(target, combined)
+        return await readImage(target.href, combined, async (next) => {
+          if (next.origin !== target.origin && !options.allowHosts?.some(host => next.hostname === host || next.hostname.endsWith('.' + host))) {
+            throw new ToolExecutionError('image_blocked', '图片跳转到未授权的域名：' + next.hostname)
+          }
+          await checkRobots(next, combined)
+        })
       } catch (error) {
-        if (signal.aborted) throw signal.reason
-        const timedOut = combined.aborted
-        throw new ToolExecutionError('image_fetch_failed', timedOut
-          ? `图片下载超过 ${timeoutMs / 1000} 秒，已停止：` + target.href
+        signal.throwIfAborted()
+        if (error instanceof ToolExecutionError) throw error
+        throw new ToolExecutionError('image_fetch_failed', combined.aborted
+          ? '图片下载超过 ' + timeoutMs / 1000 + ' 秒，已停止：' + target.href
           : '图片下载失败：' + (error instanceof Error ? error.message : String(error)))
       }
     },

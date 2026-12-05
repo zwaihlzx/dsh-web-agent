@@ -68,7 +68,10 @@ test('robots 禁止的图片源拒绝下载并缓存结论', async () => {
     source.fetch('https://site.example/img/p2.png', new AbortController().signal),
     (error: unknown) => error instanceof ToolExecutionError && /robots/.test(error.message),
   )
-  assert.equal(robotsPages.length, 1, 'robots 结论按 origin 缓存，只请求一次')
+  const signal = new AbortController().signal
+  const allowed = await source.fetch('https://site.example/public/p.png', signal)
+  assert.equal(allowed.finalUrl, 'https://site.example/public/p.png')
+  assert.equal(robotsPages.length, 1, 'robots 文件按 origin 缓存，每条路径重新判定')
 })
 
 test('下载失败(网络错误)归为 image_fetch_failed', async () => {
@@ -79,5 +82,23 @@ test('下载失败(网络错误)归为 image_fetch_failed', async () => {
   await assert.rejects(
     source.fetch('https://site.example/p.png', new AbortController().signal),
     (error: unknown) => error instanceof ToolExecutionError && error.code === 'image_fetch_failed',
+  )
+})
+
+test('图片跳转重新检查目标域名与 robots', async () => {
+  const next = new URL('https://cdn.example.com/private/p.png')
+  const readImage = async (_url: string, _signal: AbortSignal, check: (target: URL) => Promise<void>) => {
+    await check(next)
+    return { ...poster, finalUrl: next.href }
+  }
+  const readPage = async (url: string) => ({
+    url, status: 200, contentType: 'text/plain',
+    text: url.includes('cdn.example.com') ? 'User-agent: *\nDisallow: /private/' : '',
+  })
+  const signal = new AbortController().signal
+  await assert.rejects(createImageSource({ readImage, readPage }).fetch('https://site.example/p.png', signal), /未授权/)
+  await assert.rejects(
+    createImageSource({ readImage, readPage, allowHosts: [next.hostname] }).fetch('https://site.example/p.png', signal),
+    /robots/,
   )
 })

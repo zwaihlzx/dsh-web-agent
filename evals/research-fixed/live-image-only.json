@@ -1,0 +1,7 @@
+{
+  "id": "live-image-only",
+  "sourceUrl": "https://xkcd.com/1053/",
+  "question": "读取指定页面并用真实视觉工具查看主漫画 ten_thousand.png。最后一格画出了几个人？有没有画出商店建筑？请用这张图的证据编号引用；仅按可见像素回答。",
+  "searchLimit": 0,
+  "readLimit": 1
+}

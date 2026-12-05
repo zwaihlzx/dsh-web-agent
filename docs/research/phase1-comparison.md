@@ -8,9 +8,9 @@
 
 | 题 | 改前 | 改后 | 关键变化 |
 | --- | --- | --- | --- |
-| claim-attribution | partial（称大水/大睡"无公认提出者"，漏衍生逻辑） | correct（薄肌=邵艾伦，大水/大睡=网友衍生，且标注日期仅摘要未核实） | 引文全部 matched；来源缺口在回答中明示 |
-| dart-period | correct，但相容性推导只在回答里，重建简报即丢失 | correct，相容性推导以 derived 入 claims（reasoning 保留 32±2 → 30–34 与 30–36 重叠 → 结果） | **推导可离线重建** |
-| flight-passengers | correct（近130名），精确人数不可核实只写在回答里 | correct + deficient 条目记录"精确人数不可核实（仅据搜索摘要…）" | **证据缺口入简报** |
+| claim-attribution | partial（漏衍生逻辑） | partial（最终回答补充衍生逻辑，但简报只保留「练薄肌」归属） | 逐字引文匹配；简报仍缺整体口号的归属结论 |
+| dart-period | 相容性推导只在回答里 | partial（推导可重建，但把论文的缩短量区间误写为 30–36 分钟） | 已在收尾中为区间比较添加程序计算与断言 |
+| flight-passengers | partial（只证实近 130 名） | partial（只证实近 130 名，简报保留证据不足项） | 仍待核对精确人数 |
 | latest-announcement | correct | correct（口径区分两条均 quoted matched） | 维持 |
 
 ## 逐题对照
@@ -26,7 +26,7 @@
 ### dart-period（DART 数值区间）
 
 - 改前：4 条 quoted（32±2、−33.0±1.0 3σ、−36±15 初估、两种方法一致），相容性解释只在 answer。
-- 改后：5 条（4 quoted + 1 **derived**）。derived 的 reasoning 完整保留"原始数据：NASA 32±2；Nature −33.0±1.0（3σ）→ 区间 30–34 与 30–36 重叠 → 中心值差 1 分钟 → 相容"。离线 verify 重建的简报现在包含这段推导。
+- 改后：5 条（4 quoted + 1 **derived**）。derived 的 reasoning 完整保留"原始数据：NASA 32±2；Nature −33.0±1.0（3σ）→ 区间 30–34 与 30–36 重叠 → 中心值差 1 分钟 → 相容"。离线 verify 能重建这段推导，但算式有误。论文原值的 ±1 已注明为 3σ，缩短量区间是 32–34 分钟。
 - 简报对照：
   - 改前 `research/results/phase1-before/dart-period/runs/run-27ca3364-f6d6-47ed-84e4-7df2042cd9db/report.md`
   - 改后 `research/results/phase1-after/dart-period/runs/run-65d91628-66f9-40ea-928e-bd9315680b9f/report.md`
@@ -34,7 +34,7 @@
 ### flight-passengers（航班精确人数）
 
 - 改前：1 条 quoted（近130名），"精确人数不可得"只在 answer。
-- 改后：1 条 quoted + 1 条 **deficient**（"公开报道未见更精确的统一人数；仅据搜索摘要：凤凰/澎湃'130余名'，新华网正文'近130名'"）。精确到个位不可核实的事实已固化进简报。
+- 改后：1 条 quoted + 1 条 **deficient**（"公开报道未见更精确的统一人数；仅据搜索摘要：凤凰/澎湃'130余名'，新华网正文'近130名'"）。本次读取只支持约数。原文缺口已写入简报，不能据此判断公开报道都没有精确人数。
 - 简报对照：
   - 改前 `research/results/phase1-before/flight-passengers/runs/run-12e793b2-b4c3-4bc3-b28f-16962406fdea/report.md`
   - 改后 `research/results/phase1-after/flight-passengers/runs/run-bfbf2f17-f596-4351-9422-18021e4756be/report.md`
