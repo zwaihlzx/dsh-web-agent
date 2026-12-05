@@ -25,11 +25,11 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false
     let listener: ReturnType<typeof addAbortListener> | undefined
-    const settle = (apply: (value: T | unknown) => void, value: T | unknown) => {
+    const finish = (apply: () => void) => {
       if (settled) return
       settled = true
       listener?.[Symbol.dispose]()
-      apply(value)
+      apply()
     }
     if (signal.aborted) {
       // fetch 已带 aborted signal 发出，其 rejection 不再有用，吞掉避免未处理拒绝。
@@ -37,10 +37,10 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
       reject(signal.reason)
       return
     }
-    listener = addAbortListener(signal, () => settle(reject, signal.reason))
+    listener = addAbortListener(signal, () => finish(() => reject(signal.reason)))
     promise.then(
-      value => settle(resolve, value),
-      error => settle(reject, error),
+      value => finish(() => resolve(value)),
+      error => finish(() => reject(error)),
     )
   })
 }
@@ -103,13 +103,11 @@ export interface MockVisionAnswer {
   observation: string
 }
 
-/** 确定性模拟视觉模型：按图像 sha256（其次 URL）返回预设观察；未收录返回无法辨认。 */
+/** 确定性模拟视觉模型：按图像 sha256 返回预设观察；未收录返回无法辨认。 */
 export function compileMockVision(answers: MockVisionAnswer[]): VisionClient {
   const byHash = new Map<string, string>()
-  const byUrl = new Map<string, string>()
   for (const answer of answers) {
     if (answer.sha256) byHash.set(answer.sha256, answer.observation)
-    if (answer.url) byUrl.set(answer.url, answer.observation)
   }
   return {
     async observe(image, _mediaType, _question, signal) {
@@ -121,6 +119,5 @@ export function compileMockVision(answers: MockVisionAnswer[]): VisionClient {
       }
       return { text: observation, model: 'mock-vision' }
     },
-    byUrl,
   }
 }
