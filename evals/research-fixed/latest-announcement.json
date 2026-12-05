@@ -1,0 +1,7 @@
+{
+  "id": "latest-announcement",
+  "question": "NASA 官网 2026 年 11 月 1 日之后发布的最新一篇新闻稿，标题和发布日期是什么？请从 nasa.gov 官方发布页引用一句正文原话。",
+  "searchLimit": 4,
+  "readLimit": 5,
+  "siteAllowlist": ["nasa.gov"]
+}

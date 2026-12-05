@@ -1,0 +1,7 @@
+{
+  "id": "dart-period",
+  "question": "NASA 在 2022 年首次公布 DART 撞击结果时，Dimorphos 绕 Didymos 的公转周期缩短了多少分钟，测量不确定度是多少？请与 Thomas 等人在 2023 年《Nature》发表的研究对照，给出后一次的数值和误差范围，并解释两次测量为什么可以相容。请分别打开 NASA 新闻稿和原始论文，引用支持数字的短原文并附链接。",
+  "searchLimit": 4,
+  "readLimit": 5,
+  "siteAllowlist": ["nasa.gov", "nature.com"]
+}
