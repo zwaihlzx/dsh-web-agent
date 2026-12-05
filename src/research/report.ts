@@ -21,6 +21,15 @@ function citationLine(c: VerifiedCitation): string {
   return '- ' + (matched ? link(label, c.url) : label) + '「' + plain(c.quote) + '」 — ' + suffix
 }
 
+const fetchFailLabel: Record<string, string> = {
+  site_blocked: 'robots 禁止', host_not_allowed: '白名单外', redirect_blocked: '跳转被禁止',
+  site_rules_unavailable: 'robots 无法确认', source_not_found: '404', http_error: 'HTTP 错误',
+  read_timeout: '读取超时', read_limit: '读取预算用尽', read_failed: '连接失败',
+  no_static_text: '无静态正文', unsupported_content_type: '类型不支持', pdf_no_text: 'PDF 无文字',
+  pdf_extract_failed: 'PDF 提取失败', pdf_tool_missing: '缺少 PDF 工具', address_blocked: '地址校验拒绝',
+  page_too_large: '超过大小限制', redirect_limit: '跳转过多',
+}
+
 export function renderReport(
   run: ResearchRun,
   task: ResearchTask,
@@ -36,13 +45,30 @@ export function renderReport(
     const end = task.timeRange.end ?? '不限'
     lines.push('> 时间范围 ' + plain(start) + ' 至 ' + plain(end) + '（发布时间未自动提取，需人工核对来源是否在范围内）', '')
   }
+  if (run.fetches.length) {
+    lines.push('## 资料获取', '')
+    for (const fetch of run.fetches) {
+      if (fetch.ok) {
+        lines.push('- 已读 ' + plain(fetch.url))
+      } else {
+        const label = fetch.code ? fetchFailLabel[fetch.code] ?? fetch.code : '失败'
+        lines.push('- 未读到 ' + plain(fetch.url) + '（' + label + '）' + (fetch.reason ? '：' + plain(fetch.reason) : ''))
+      }
+    }
+    lines.push('')
+  }
   lines.push('## 结论', '')
   if (!claims.some(claim => claim.citations.some(citation => citation.status === 'matched'))) {
     lines.push('证据不足，暂无可在快照原文中定位的引文。', '')
   }
   for (const claim of claims) {
     const noMatch = !claim.citations.some(citation => citation.status === 'matched')
-    lines.push('- ' + plain(claim.statement) + (noMatch ? '（证据不足）' : ''))
+    const tag = claim.basis === 'derived' ? '（推导）'
+      : claim.basis === 'deficient' ? '（证据不足）'
+        : noMatch ? '（证据不足）' : ''
+    lines.push('- ' + plain(claim.statement) + tag)
+    if (claim.basis === 'derived' && claim.reasoning) lines.push('  推导：' + plain(claim.reasoning))
+    if (claim.basis === 'deficient' && claim.reasoning) lines.push('  缺少：' + plain(claim.reasoning))
     for (const citation of claim.citations) lines.push('  ' + citationLine(citation))
   }
   lines.push('', '## 来源快照', '')

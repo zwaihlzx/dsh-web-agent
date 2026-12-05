@@ -48,6 +48,11 @@ test('diffRuns 按 URL 与内容哈希分类新增/变化/缺失/未变', () => 
     { id: 'b2', url: 'https://x/3', title: '', kind: 'html', fetchedAt: '', contentHash: 'h3', fragments: [] },
   ]
   const older = { ...base[0], id: 'b0', fetchedAt: '2026-01-01' }
+  const diff = diffRuns([...base, older], cur)
+  assert.deepEqual(diff.added, ['https://x/3'])
+  assert.deepEqual(diff.changed, ['https://x/1'])
+  assert.deepEqual(diff.missing, ['https://x/2'])
+  assert.deepEqual(diff.unchanged, [])
   cur[0].fetchedAt = '2026-01-02'
   const d = diffRuns(base, [...cur, older])
   assert.deepEqual(d, diffRuns(base, [older, ...cur]))
@@ -55,6 +60,30 @@ test('diffRuns 按 URL 与内容哈希分类新增/变化/缺失/未变', () => 
   assert.deepEqual(d.changed, ['https://x/1'])
   assert.deepEqual(d.missing, ['https://x/2'])
   assert.deepEqual(d.unchanged, [])
+})
+
+test('简报标注推导与证据不足，并列出读取失败原因', () => {
+  const task: ResearchTask = { id: 't1', question: '问题', searchLimit: 4, readLimit: 5 }
+  const run: ResearchRun = {
+    id: 'r1', taskId: 't1', startedAt: '', model: 'm', promptVersion: 'v1', status: 'done',
+    searchQueries: [], fetches: [
+      { url: 'https://a/ok', ok: true },
+      { url: 'https://a/dead', ok: false, code: 'read_timeout', reason: '读取超过 15 秒' },
+    ],
+  }
+  const snap: SourceSnapshot = { id: 's1', url: 'https://a/x', title: '标题', kind: 'html', fetchedAt: '', contentHash: 'abc', fragments: [{ index: 1, text: '正文' }] }
+  const claims: VerifiedClaim[] = [
+    { id: 'c1', statement: '推导结论', basis: 'derived', reasoning: 'NASA 32 ± 2 分钟（原文）→ 与 33 ± 1 相交 → 相容', citations: [{ sourceId: 's1', location: 1, quote: '正文', url: 'https://a/x', status: 'matched' }] },
+    { id: 'c2', statement: '无法核实', basis: 'deficient', reasoning: '仅搜索摘要', citations: [] },
+  ]
+  const md = renderReport(run, task, [snap], claims)
+  assert.match(md, /（推导）/)
+  assert.match(md, /32 ± 2 分钟/)
+  assert.match(md, /（证据不足）/)
+  assert.match(md, /仅搜索摘要/)
+  assert.match(md, /资料获取/)
+  assert.match(md, /read_timeout|超时/)
+  assert.match(md, /读取超过 15 秒/)
 })
 
 test('research-cli verify 写出可核查 report.md', async () => {
