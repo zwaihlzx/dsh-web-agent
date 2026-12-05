@@ -114,20 +114,20 @@ export async function runResearch(input: ResearchTask, options: {
   try {
     const researchTools = visual
       ? [
-          submitClaimTool(snapshots, claim => claims.push(claim)),
-          createReadImageTool({
-            snapshots,
-            task,
-            ledger,
-            taskId: task.id,
-            runId: run.id,
-            vision: options.vision!,
-            images: options.imageSource ?? createImageSource({}),
-            plan: options.visionPlan ?? {},
-            onEvidence: evidence => imageEvidence.set(evidence.id, evidence),
-          }),
-        ]
-        : [submitClaimTool(snapshots, claim => claims.push(claim))]
+        submitClaimTool(snapshots, claim => claims.push(claim)),
+        createReadImageTool({
+          snapshots,
+          task,
+          ledger,
+          taskId: task.id,
+          runId: run.id,
+          vision: options.vision!,
+          images: options.imageSource ?? createImageSource({}),
+          plan: options.visionPlan ?? {},
+          onEvidence: evidence => imageEvidence.set(evidence.id, evidence),
+        }),
+      ]
+      : [submitClaimTool(snapshots, claim => claims.push(claim))]
     agent = new Agent({
       llm: options.llm,
       plugins: [webPlugin({
