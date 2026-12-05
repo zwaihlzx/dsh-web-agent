@@ -1,7 +1,8 @@
 import { strictQuoteMatchesIn } from '../web/quote.ts'
-import type { EvidenceClaim, SourceSnapshot, VerifiedCitation, VerifiedClaim } from './types.ts'
+import type { ClaimBasis, EvidenceClaim, SourceSnapshot, VerifiedCitation, VerifiedClaim } from './types.ts'
 
-export function verifyClaim(claim: EvidenceClaim, snapshots: ReadonlyMap<string, SourceSnapshot>): VerifiedClaim {
+export function verifyClaim(claim: EvidenceClaim & { basis?: ClaimBasis }, snapshots: ReadonlyMap<string, SourceSnapshot>): VerifiedClaim {
+  const basis: ClaimBasis = claim.basis ?? 'quoted'
   const citations: VerifiedCitation[] = claim.citations.map((ref) => {
     const snapshot = snapshots.get(ref.sourceId)
     if (!snapshot) {
@@ -18,5 +19,5 @@ export function verifyClaim(claim: EvidenceClaim, snapshots: ReadonlyMap<string,
     const url = snapshot.kind === 'pdf' ? new URL(`#page=${ref.location}`, snapshot.url).href : snapshot.url
     return { ...citation, url, status: 'matched' }
   })
-  return { id: claim.id, statement: claim.statement, citations }
+  return { id: claim.id, statement: claim.statement, citations, basis, ...(claim.reasoning ? { reasoning: claim.reasoning } : {}) }
 }

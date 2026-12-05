@@ -201,7 +201,7 @@ test('submit_claim 工具把结构化结论收集到回调', async () => {
   const snap = snapshotFromRaw({ url: 'https://example.com/doc', title: '', text: '原文' }, 's1')
   const tool = submitClaimTool(new Map([[snap.id, snap]]), c => claims.push(c))
   await tool.execute({ statement: '结论', citations: [{ sourceId: 's1', location: 1, quote: '原文' }] }, { signal: new AbortController().signal })
-  assert.deepEqual(claims, [{ id: 'c1', statement: '结论', citations: [{ sourceId: 's1', location: 1, quote: '原文' }] }])
+  assert.deepEqual(claims, [{ id: 'c1', statement: '结论', citations: [{ sourceId: 's1', location: 1, quote: '原文' }], basis: 'quoted' }])
 })
 
 test('allowHosts 白名单在读取前拒绝名单外主机', async () => {

@@ -22,7 +22,15 @@ export interface SourceSnapshot {
 }
 
 export interface CitationRef { sourceId: string; location: number; quote: string }
-export interface EvidenceClaim { id: string; statement: string; citations: CitationRef[] }
+
+export type ClaimBasis = 'quoted' | 'derived' | 'deficient'
+export interface EvidenceClaim {
+  id: string
+  statement: string
+  citations: CitationRef[]
+  basis: ClaimBasis
+  reasoning?: string
+}
 
 export type CitationStatus = 'matched' | 'not_found' | 'no_location' | 'unknown_source'
 export interface VerifiedCitation {
@@ -34,7 +42,13 @@ export interface VerifiedCitation {
   kind?: SourceSnapshot['kind']
   reason?: string
 }
-export interface VerifiedClaim { id: string; statement: string; citations: VerifiedCitation[] }
+export interface VerifiedClaim {
+  id: string
+  statement: string
+  citations: VerifiedCitation[]
+  basis: ClaimBasis
+  reasoning?: string
+}
 
 export interface ResearchTask {
   id: string
