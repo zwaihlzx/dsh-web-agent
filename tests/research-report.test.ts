@@ -136,7 +136,7 @@ test('报告明确标出零证据并链接到 PDF 实际页码', () => {
   assert.match(md, /PDF 最多提取前 8 页/)
   assert.doesNotMatch(md, /模型预览已截断/)
   assert.match(md, /缺少引文（证据不足）/)
-  assert.match(renderReport(run, task, [], []), /暂无可在快照原文中定位的引文/)
+  assert.match(renderReport(run, task, [], []), /暂无可在快照原文或图像证据中定位的引文/)
 })
 
 test('研究 CLI 不再套用 120 秒期限，仍响应 Ctrl+C', async () => {
@@ -167,4 +167,43 @@ test('研究 CLI 不再套用 120 秒期限，仍响应 Ctrl+C', async () => {
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('简报渲染图像证据节与图像引文，损坏时标注证据编号', () => {
+  const task: ResearchTask = { id: 't1', question: '海报日期', searchLimit: 4, readLimit: 5 }
+  const run: ResearchRun = { id: 'r1', taskId: 't1', startedAt: '', model: 'm', promptVersion: 'v1', status: 'done', searchQueries: [], fetches: [] }
+  const images = [{
+    id: 'e1', snapshotId: 's1', pageUrl: 'https://a/p', imageUrl: 'https://a/p.png',
+    capturedAt: '2026-01-01T00:00:00Z', mediaType: 'image/png', byteSize: 3, sha256: 'abc123',
+    file: 'images/e1.png', visionStatus: 'observed', observation: '图中日期 2026-12-31', visionModel: 'mock',
+  }]
+  const claims: VerifiedClaim[] = [{
+    id: 'c1', statement: '截止日期 2026-12-31', basis: 'quoted', citations: [{
+      sourceId: 'e1', location: 1, quote: '图中日期', url: 'https://a/p.png', status: 'image_verified',
+      citationKind: 'image', file: 'images/e1.png',
+    }],
+  }]
+  const md = renderReport(run, task, [], claims, images)
+  assert.match(md, /图像证据/)
+  assert.match(md, /\[图 e1\]\(images\/e1\.png\)/)
+  assert.match(md, /图中日期 2026-12-31/)
+  const corrupt = renderReport(run, task, [], [{
+    id: 'c1', statement: 'x', basis: 'quoted', citations: [{
+      sourceId: 'e1', location: 1, quote: '图中日期', url: 'https://a/p.png', status: 'image_corrupt',
+      citationKind: 'image', file: 'images/e1.png', reason: '图片文件与账本哈希不符（证据 e1 已损坏）',
+    }],
+  }], images)
+  assert.match(corrupt, /证据 e1 已损坏/)
+})
+
+test('diffRuns 报告图像换图与未采集', () => {
+  const image = (sha256: string) => ({
+    id: 'e1', snapshotId: 's1', pageUrl: 'https://x/1', imageUrl: 'https://x/p.png',
+    capturedAt: '', mediaType: 'image/png', byteSize: 1, sha256, file: 'images/e1.png', visionStatus: 'observed',
+  })
+  const diff = diffRuns([], [], [image('aaa')], [image('bbb')])
+  assert.deepEqual(diff.images?.changed, ['https://x/1\u0000https://x/p.png'])
+  const uncaptured = diffRuns([], [], [image('aaa')], [])
+  assert.deepEqual(uncaptured.images?.removed, ['https://x/1\u0000https://x/p.png'])
+  assert.deepEqual(uncaptured.images?.uncaptured, [{ pageUrl: 'https://x/1', run: 'a' }])
 })

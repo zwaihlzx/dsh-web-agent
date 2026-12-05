@@ -114,7 +114,7 @@ export async function runResearch(input: ResearchTask, options: {
   try {
     const researchTools = visual
       ? [
-        submitClaimTool(snapshots, claim => claims.push(claim)),
+        submitClaimTool(snapshots, claim => claims.push(claim), imageEvidence),
         createReadImageTool({
           snapshots,
           task,
@@ -127,7 +127,7 @@ export async function runResearch(input: ResearchTask, options: {
           onEvidence: evidence => imageEvidence.set(evidence.id, evidence),
         }),
       ]
-      : [submitClaimTool(snapshots, claim => claims.push(claim))]
+      : [submitClaimTool(snapshots, claim => claims.push(claim), imageEvidence)]
     agent = new Agent({
       llm: options.llm,
       plugins: [webPlugin({

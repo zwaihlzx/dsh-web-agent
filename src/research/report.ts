@@ -1,6 +1,6 @@
 import type { Ledger } from './ledger.ts'
-import type { ResearchRun, ResearchTask, SourceSnapshot, VerifiedCitation, VerifiedClaim } from './types.ts'
-import { verifyClaim } from './verify.ts'
+import type { ImageEvidence, ResearchRun, ResearchTask, SourceSnapshot, VerifiedCitation, VerifiedClaim } from './types.ts'
+import { verifyClaimsAsync } from './verify.ts'
 
 function plain(value: string): string {
   return value.replace(/\s+/g, ' ').trim().replace(/[\\[\]<>_*~\x60+"|]/g, '\\$&')
@@ -13,6 +13,12 @@ function link(label: string, address: string): string {
 }
 
 function citationLine(c: VerifiedCitation): string {
+  if (c.citationKind === 'image') {
+    const label = '[图 ' + plain(c.sourceId) + '](' + (c.file ?? 'images/' + c.sourceId) + ')'
+    const suffix = c.status === 'image_verified' ? '完整性检查通过'
+      : '未核实：' + plain(c.reason ?? '')
+    return '- ' + label + '「' + plain(c.quote) + '」 — ' + suffix
+  }
   const location = c.kind === 'pdf' ? '第 ' + c.location + ' 页'
     : c.kind === 'html' ? '片段 ' + c.location : '位置 ' + c.location
   const label = plain(c.sourceId) + ' ' + location
@@ -35,6 +41,7 @@ export function renderReport(
   task: ResearchTask,
   snapshots: readonly SourceSnapshot[],
   claims: readonly VerifiedClaim[],
+  images: readonly ImageEvidence[] = [],
 ): string {
   const lines = [
     '# ' + plain(task.question), '',
@@ -58,11 +65,13 @@ export function renderReport(
     lines.push('')
   }
   lines.push('## 结论', '')
-  if (!claims.some(claim => claim.citations.some(citation => citation.status === 'matched'))) {
-    lines.push('证据不足，暂无可在快照原文中定位的引文。', '')
+  const hasVerified = (claim: VerifiedClaim) =>
+    claim.citations.some(citation => citation.status === 'matched' || citation.status === 'image_verified')
+  if (!claims.some(hasVerified)) {
+    lines.push('证据不足，暂无可在快照原文或图像证据中定位的引文。', '')
   }
   for (const claim of claims) {
-    const noMatch = !claim.citations.some(citation => citation.status === 'matched')
+    const noMatch = !hasVerified(claim)
     const tag = claim.basis === 'derived' ? '（推导）'
       : claim.basis === 'deficient' ? '（证据不足）'
         : noMatch ? '（证据不足）' : ''
@@ -70,6 +79,18 @@ export function renderReport(
     if (claim.basis === 'derived' && claim.reasoning) lines.push('  推导：' + plain(claim.reasoning))
     if (claim.basis === 'deficient' && claim.reasoning) lines.push('  缺少：' + plain(claim.reasoning))
     for (const citation of claim.citations) lines.push('  ' + citationLine(citation))
+  }
+  if (images.length) {
+    lines.push('', '## 图像证据', '')
+    for (const image of images) {
+      const status = image.visionStatus === 'observed' ? '已识别 · ' + plain(image.observation ?? '')
+        : image.visionStatus === 'failed' ? '识别失败 · ' + plain(image.visionError ?? '')
+          : '已采集未识别'
+      lines.push('- ' + plain(image.id) + ' [本地图像](' + image.file + ') · 图像来源 ' + plain(image.imageUrl) +
+        ' · 来自 ' + plain(image.pageUrl) + ' · sha256 ' + image.sha256.slice(0, 12) +
+        ' · ' + status + (image.visionModel ? ' · 模型 ' + plain(image.visionModel) : '') +
+        ' · 采集于 ' + plain(image.capturedAt))
+    }
   }
   lines.push('', '## 来源快照', '')
   if (snapshots.some(source => source.kind === 'pdf')) {
@@ -89,6 +110,12 @@ export async function writeRunReport(ledger: Ledger, run: ResearchRun): Promise<
   const task = run.task ?? await ledger.loadTask(taskId)
   const snapshots = await ledger.loadSnapshots(taskId, id)
   const byId = new Map(snapshots.map(snapshot => [snapshot.id, snapshot]))
-  const claims = (await ledger.loadClaims(taskId, id)).map(claim => verifyClaim(claim, byId))
-  await ledger.saveReport(taskId, id, renderReport(run, task, snapshots, claims))
+  const imageEvidence = await ledger.loadImageEvidence(taskId, id).catch(() => [])
+  const claims = await verifyClaimsAsync(
+    await ledger.loadClaims(taskId, id),
+    byId,
+    new Map(imageEvidence.map(image => [image.id, image])),
+    file => ledger.loadImageFile(taskId, id, file),
+  )
+  await ledger.saveReport(taskId, id, renderReport(run, task, snapshots, claims, imageEvidence))
 }

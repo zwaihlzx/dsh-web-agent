@@ -53,7 +53,8 @@ export interface ImageEvidence {
   visionError?: string
 }
 
-export interface CitationRef { sourceId: string; location: number; quote: string }
+export type CitationKind = 'text' | 'image'
+export interface CitationRef { sourceId: string; location: number; quote: string; kind?: CitationKind }
 
 export type ClaimBasis = 'quoted' | 'derived' | 'deficient'
 export interface EvidenceClaim {
@@ -64,7 +65,7 @@ export interface EvidenceClaim {
   reasoning?: string
 }
 
-export type CitationStatus = 'matched' | 'not_found' | 'no_location' | 'unknown_source'
+export type CitationStatus = 'matched' | 'not_found' | 'no_location' | 'unknown_source' | 'image_verified' | 'image_missing' | 'image_corrupt' | 'image_unreadable'
 export interface VerifiedCitation {
   sourceId: string
   location: number
@@ -72,6 +73,8 @@ export interface VerifiedCitation {
   url: string
   status: CitationStatus
   kind?: SourceSnapshot['kind']
+  citationKind?: CitationKind
+  file?: string
   reason?: string
 }
 export interface VerifiedClaim {
