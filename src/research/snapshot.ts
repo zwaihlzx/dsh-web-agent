@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { RawPage, SourceFragment, SourceSnapshot } from './types.ts'
+import type { ImageCandidate, RawPage, SourceFragment, SourceSnapshot } from './types.ts'
 
 export function hashText(text: string): string {
   return createHash('sha256').update(text.normalize('NFKC')).digest('hex')
@@ -14,7 +14,7 @@ export function hashFragments(kind: SourceSnapshot['kind'], fragments: readonly 
   return hashText(JSON.stringify([kind, fragments.map(({ index, text }) => [index, text.replace(/\r\n/g, '\n').trim()])]))
 }
 
-export function snapshotFromRaw(raw: RawPage, id: string): SourceSnapshot {
+export function snapshotFromRaw(raw: RawPage, id: string, images?: ImageCandidate[]): SourceSnapshot {
   const fragments = raw.pdf
     ? raw.pdf.pages.map(p => ({ index: p.page, text: p.text }))
     : splitFragments(raw.text)
@@ -28,5 +28,6 @@ export function snapshotFromRaw(raw: RawPage, id: string): SourceSnapshot {
     contentHash: hashFragments(kind, fragments),
     ...(raw.rendered ? { rendered: true } : {}),
     fragments,
+    ...(images?.length ? { images } : {}),
   }
 }

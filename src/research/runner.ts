@@ -1,12 +1,16 @@
 import { Agent, type Llm } from '../core/index.ts'
 import { collectToolTraces } from '../core/session/trace.ts'
 import { webPlugin, type WebPluginOptions } from '../web/plugin.ts'
+import { extractPageImages, createImageSource, type ImageSource } from '../web/images.ts'
+import { publicUrl } from '../web/http.ts'
 import { webLimits } from '../web/tools.ts'
 import { assertResearchId, createLedger } from './ledger.ts'
 import { writeRunReport } from './report.ts'
 import { snapshotFromRaw } from './snapshot.ts'
 import { submitClaimTool } from './claims-tool.ts'
-import type { EvidenceClaim, ResearchRun, ResearchTask, SourceSnapshot } from './types.ts'
+import { createReadImageTool, type VisionPlan } from './vision-tool.ts'
+import type { VisionClient } from './vision.ts'
+import type { EvidenceClaim, ImageEvidence, ResearchRun, ResearchTask, SourceSnapshot } from './types.ts'
 
 const promptVersion = 'research-v2'
 const researchPrompt = [
@@ -37,7 +41,7 @@ function readDate(value: unknown): string | undefined {
 
 export function validateResearchTask(value: unknown): ResearchTask {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('任务文件须包含一个 JSON 对象')
-  const { id, question, searchLimit, readLimit: reads, siteAllowlist, timeRange } = value as Record<string, unknown>
+  const { id, question, sourceUrl, searchLimit, readLimit: reads, siteAllowlist, timeRange } = value as Record<string, unknown>
   assertResearchId(id)
   if (typeof question !== 'string' || !question.trim() || question.trim().length > 2000) {
     throw new Error('question 必须是 1–2000 字符的非空文本')
@@ -46,6 +50,14 @@ export function validateResearchTask(value: unknown): ResearchTask {
     id, question: question.trim(),
     searchLimit: readLimit(searchLimit, webLimits.search, 'searchLimit'),
     readLimit: readLimit(reads, webLimits.read, 'readLimit'),
+  }
+  if (sourceUrl !== undefined) {
+    if (typeof sourceUrl !== 'string') throw new Error('sourceUrl 必须是 http/https 公网地址字符串')
+    try {
+      task.sourceUrl = publicUrl(sourceUrl).href
+    } catch (error) {
+      throw new Error('sourceUrl 无效：' + (error instanceof Error ? error.message : String(error)))
+    }
   }
   if (siteAllowlist !== undefined) {
     if (!Array.isArray(siteAllowlist) || siteAllowlist.some(host =>
@@ -74,6 +86,10 @@ export async function runResearch(input: ResearchTask, options: {
   readPdf?: WebPluginOptions['readPdf']
   renderer?: WebPluginOptions['renderer']
   signal?: AbortSignal
+  vision?: VisionClient
+  imageSource?: ImageSource
+  allowImageHosts?: string[]
+  visionPlan?: Partial<VisionPlan>
 }): Promise<ResearchRun> {
   const task = validateResearchTask(input)
   const ledger = createLedger(options.root)
@@ -85,14 +101,33 @@ export async function runResearch(input: ResearchTask, options: {
   const run = await ledger.startRun(task.id, { task, model: options.model, promptVersion })
   const snapshots = new Map<string, SourceSnapshot>()
   const claims: EvidenceClaim[] = []
+  const imageEvidence = new Map<string, ImageEvidence>()
   let storageError: unknown
   const { searchLimit, readLimit } = task
   const range = task.timeRange
+  const visual = options.vision !== undefined
   const context = '研究预算最多搜索 ' + searchLimit + ' 次、读取 ' + readLimit + ' 次。' +
     (range ? ' 研究时间范围 ' + (range.start ?? '不限') + ' 至 ' + (range.end ?? '不限') + '。注意资料发布日期与事实发生日期。' : '') +
+    (task.sourceUrl ? ' 优先读取指定来源 ' + task.sourceUrl + '。' : '') +
     ' 无法读取或只有摘要时，用 basis=deficient 提交并在 reasoning 说明原因；最终回答同样注明证据不足。'
   let agent: Agent | undefined
   try {
+    const researchTools = visual
+      ? [
+          submitClaimTool(snapshots, claim => claims.push(claim)),
+          createReadImageTool({
+            snapshots,
+            task,
+            ledger,
+            taskId: task.id,
+            runId: run.id,
+            vision: options.vision!,
+            images: options.imageSource ?? createImageSource({}),
+            plan: options.visionPlan ?? {},
+            onEvidence: evidence => imageEvidence.set(evidence.id, evidence),
+          }),
+        ]
+      : [submitClaimTool(snapshots, claim => claims.push(claim))]
     agent = new Agent({
       llm: options.llm,
       plugins: [webPlugin({
@@ -105,7 +140,10 @@ export async function runResearch(input: ResearchTask, options: {
         allowHosts: task.siteAllowlist,
         onRead(raw) {
           const latest = [...snapshots.values()].findLast(s => s.url === raw.url)
-          const incoming = snapshotFromRaw(raw, 's' + (snapshots.size + 1))
+          const incoming = snapshotFromRaw(raw, 's' + (snapshots.size + 1),
+            visual && raw.html ? extractPageImages(raw.html, raw.url, options.allowImageHosts ?? [])
+              .map((image, index) => ({ id: 'i' + (index + 1), snapshotId: 's' + (snapshots.size + 1), url: image.url, alt: image.alt, context: image.context }))
+              : undefined)
           const sameRead = latest?.contentHash === incoming.contentHash && latest.rendered === incoming.rendered &&
             latest.fragments.length === incoming.fragments.length &&
             latest.fragments.every(({ text, index }, i) =>
@@ -126,9 +164,14 @@ export async function runResearch(input: ResearchTask, options: {
           }
         },
       })],
-      sections: [{ name: 'research', order: 110, text: context + '\n' + researchPrompt }],
-      tools: [submitClaimTool(snapshots, claim => claims.push(claim))],
-      maxSteps: searchLimit + readLimit + 3,
+      sections: [{
+        name: 'research', order: 110,
+        text: context + '\n' + researchPrompt + (visual
+          ? '\n视觉取证：read_image 会从已读网页自动选图识别。仅在问题明确要求查看图片，或正文缺少回答问题所需事实时调用；正文足够时不要调用。'
+          : ''),
+      }],
+      tools: researchTools,
+      maxSteps: searchLimit + readLimit + (visual ? 5 : 3),
       maxToolOutput: 20_000,
       retryToolArgumentsFor: 'submit_claim',
       requireAnswer: true,
@@ -161,4 +204,6 @@ function collectResearchTrace(run: ResearchRun, agent: Agent): void {
     call.name === 'web_fetch' && typeof call.arguments.url === 'string'
       ? [{ url: call.arguments.url, ok: status === 'done', code, reason: error }]
       : [])
+  const imageCalls = traces.filter(({ call }) => call.name === 'read_image').length
+  if (imageCalls) run.imageCalls = imageCalls
 }

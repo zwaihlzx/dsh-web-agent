@@ -312,7 +312,7 @@ export function createWebTools(options: {
     }
     return previewContent(
       { url: page.url, ...requested, ...content },
-      { url: page.url, title: content.title, text: content.text },
+      { url: page.url, title: content.title, text: content.text, html: page.text },
     )
   }
 

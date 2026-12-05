@@ -2,6 +2,7 @@ export interface RawPage {
   url: string
   title: string
   text: string
+  html?: string
   rendered?: true
   pdf?: { pages: { page: number; text: string }[] }
 }
@@ -84,6 +85,7 @@ export interface VerifiedClaim {
 export interface ResearchTask {
   id: string
   question: string
+  sourceUrl?: string
   timeRange?: { start?: string; end?: string }
   siteAllowlist?: string[]
   searchLimit: number
@@ -102,4 +104,5 @@ export interface ResearchRun {
   error?: string
   searchQueries: string[]
   fetches: { url: string; ok: boolean; code?: string; reason?: string }[]
+  imageCalls?: number
 }

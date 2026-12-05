@@ -6,11 +6,13 @@ import { diffRuns } from './research/diff.ts'
 import { createLedger } from './research/ledger.ts'
 import { writeRunReport } from './research/report.ts'
 import { runResearch, validateResearchTask } from './research/runner.ts'
+import { createOpenAiVision, compileMockVision } from './research/vision.ts'
 
 const usage = [
-  'npm run research -- run --task-file <任务 JSON> --root <账本目录>',
+  'npm run research -- run --task-file <任务 JSON> --root <账本目录> [--visual]',
   'npm run research -- verify --task <id> --run <id> --root <账本目录>',
   'npm run research -- compare --task <id> --run-a <id> --run-b <id> --root <账本目录>',
+  '视觉相关环境变量：DSH_VISION_MOCK=1 + DSH_VISION_MOCK_FILE=<mock 观察表 JSON> 使用模拟视觉；DSH_IMAGE_CDN_HOSTS=域名1,域名2 允许跨域图片 CDN。',
 ].join('\n')
 
 async function main(): Promise<void> {
@@ -20,12 +22,15 @@ async function main(): Promise<void> {
     return
   }
 
-  const flags = command === 'run' ? ['task-file', 'root']
+  const flags = command === 'run' ? ['task-file', 'root', 'visual']
     : command === 'verify' ? ['task', 'run', 'root']
       : command === 'compare' ? ['task', 'run-a', 'run-b', 'root'] : undefined
   if (!flags) throw new Error(usage)
-  const { values } = parseArgs({ args, options: Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])) })
-  for (const flag of flags) {
+  const { values } = parseArgs({
+    args,
+    options: Object.fromEntries(flags.map(flag => [flag, flag === 'visual' ? { type: 'boolean' } : { type: 'string' }])),
+  })
+  for (const flag of flags.filter(flag => flag !== 'visual')) {
     const value = values[flag]
     if (typeof value !== 'string' || !value.trim()) throw new Error('缺少参数 --' + flag)
   }
@@ -39,6 +44,21 @@ async function main(): Promise<void> {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
     const { llm, webOptions } = loadCliConfig()
+    let vision: ReturnType<typeof createOpenAiVision> | undefined
+    if (values.visual) {
+      const mockFile = process.env.DSH_VISION_MOCK_FILE?.trim()
+      if (process.env.DSH_VISION_MOCK === '1' && mockFile) {
+        const table = JSON.parse(await readFile(mockFile, 'utf8')) as { images?: { url?: string; sha256?: string; observation: string }[] }
+        vision = compileMockVision(table.images ?? [])
+      } else {
+        vision = createOpenAiVision({
+          apiKey: process.env.DEEPSEEK_API_KEY!.trim(),
+          baseUrl: process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1',
+          model: process.env.DEEPSEEK_MODEL!.trim(),
+        })
+      }
+    }
+    const imageHosts = (process.env.DSH_IMAGE_CDN_HOSTS ?? '').split(',').map(host => host.trim()).filter(Boolean)
     const controller = new AbortController()
     const interrupt = () => controller.abort(new Error('任务已取消'))
     process.once('SIGINT', interrupt)
@@ -46,6 +66,8 @@ async function main(): Promise<void> {
       const run = await runResearch(task, {
         llm, apiKey: webOptions.apiKey, renderer: webOptions.renderer, root, model: process.env.DEEPSEEK_MODEL?.trim(),
         signal: controller.signal,
+        vision,
+        allowImageHosts: imageHosts,
       })
       console.log('运行 ' + run.id)
       console.log('简报 ' + resolve(root, task.id, 'runs', run.id, 'report.md'))
