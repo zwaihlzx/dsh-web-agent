@@ -1,11 +1,13 @@
 // 同址换图演示：同一网页 URL、同一图片 URL，两次运行之间只替换海报字节。
 // 运行：DSH_ALLOW_LOOPBACK=1 node --env-file-if-exists=.env examples/visual-demo.ts （npm run demo:visual）
-// 断言：双版本简报各自答对日期、断网可重建、compare 报告换图、损坏图片 verify 报证据编号。
+// 断言：双版本简报各自答对日期、断网可重建、compare 报告换图、损坏检测在隔离副本执行。
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createLedger } from '../src/research/ledger.ts'
 import { runResearch } from '../src/research/runner.ts'
 import { writeRunReport } from '../src/research/report.ts'
@@ -109,16 +111,28 @@ const diff = diffRuns(snapA, snapB, imgA, imgB)
 check('compare 正文未变', diff.changed.length === 0 && diff.unchanged.length === 1)
 check('compare 报告图像变化（换图）', diff.images?.changed.length === 1 && diff.images.changed[0].includes(posterUrl))
 
-// 损坏图片：verify 报证据编号
-await writeFile(join(root, task.id, 'runs', runA.id, 'images', 'e1.png'), Buffer.from('corrupted-bytes'))
-await writeRunReport(ledger, runA)
-const corruptReport = await readFile(join(root, task.id, 'runs', runA.id, 'report.md'), 'utf8')
-check('损坏图片 verify 报出证据编号 e1', /证据 e1 已损坏/.test(corruptReport))
+// 损坏检测：在隔离账本副本执行，正式演示产物保持不变
+const corruptRoot = root + '-corrupt'
+await rm(corruptRoot, { recursive: true, force: true })
+await cp(join(root, task.id), join(corruptRoot, task.id), { recursive: true })
+await writeFile(join(corruptRoot, task.id, 'runs', runA.id, 'images', 'e1.png'), Buffer.from('corrupted-bytes'))
+const corruptVerify = spawnSync(process.execPath, [
+  fileURLToPath(new URL('../src/research-cli.ts', import.meta.url)),
+  'verify', '--task', task.id, '--run', runA.id, '--root', corruptRoot,
+], { encoding: 'utf8' })
+check('隔离副本 verify 返回非零退出码', corruptVerify.status !== 0, 'exit ' + corruptVerify.status)
+check('损坏 verify 指出证据编号 e1', /e1/.test(corruptVerify.stderr + corruptVerify.stdout))
+const intactA = await ledger.loadImageFile(task.id, runA.id, 'images/e1.png')
+check('正式版本 A 图像在损坏检测后仍完好', sha(intactA) === sha(posterA))
 
 console.log('')
-console.log('双版本简报与证据目录：')
-console.log('  A ' + join(root, task.id, 'runs', runA.id) + '/（report.md、images/e1.png）')
-console.log('  B ' + join(root, task.id, 'runs', runB.id) + '/（report.md、images/e1.png）')
+console.log('账本目录 ' + root + '（任务 ' + task.id + '）')
+console.log('  A 运行 ' + runA.id + ' · 简报 ' + join(root, task.id, 'runs', runA.id, 'report.md'))
+console.log('  B 运行 ' + runB.id + ' · 简报 ' + join(root, task.id, 'runs', runB.id, 'report.md'))
+console.log('离线核验与对比（可复制执行）：')
+console.log('  npm run research -- verify --task ' + task.id + ' --run ' + runA.id + ' --root ' + root)
+console.log('  npm run research -- compare --task ' + task.id + ' --run-a ' + runA.id + ' --run-b ' + runB.id + ' --root ' + root)
+console.log('损坏检测副本 ' + corruptRoot + '（images/e1.png 已故意损坏，可对 --run ' + runA.id + ' 复跑 verify 观察报错）')
 const failed = results.filter(result => !result.ok)
 if (failed.length) {
   console.error('演示未通过：' + failed.map(result => result.name).join('；'))

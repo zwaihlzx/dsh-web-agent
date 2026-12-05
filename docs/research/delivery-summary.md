@@ -59,7 +59,7 @@ DSH_VISION_MOCK=1 DSH_VISION_MOCK_FILE=<观察表.json> npm run research -- run 
 ## 4. 双版本图像简报与证据目录（同址换图演示）
 
 - 演示通过（9/9 断言）：运行 `npm run demo:visual` 输出 A/B 两版目录（report.md + images/e1.png 各自保留字节）
-- 验收点：A 答对 2026-12-31、B 答对 2027-03-01、断网各自重建、compare 报告换图、损坏图片 verify 报证据编号 e1
+- 验收点：A 答对 2026-12-31、B 答对 2027-03-01、断网各自重建、compare 报告换图；损坏检测在隔离账本副本执行（verify 返回非零退出码并指出证据 e1），正式产物不受影响
 
 ## 5. 逐题评测结果
 

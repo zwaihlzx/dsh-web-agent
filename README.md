@@ -248,6 +248,27 @@ HTTPS 代理模式默认关闭自助注册。管理员可设置 `DSH_ALLOW_REGIS
 
 `npm run research -- run --task-file research/tasks/notice.json --root research/results` 运行研究任务并生成可点击引文的 Markdown 简报。用 `verify` 从本地快照重建报告，用 `compare` 对比两次运行的来源变化。命令、另外两类任务及实测结果见[研究工作流演示](docs/research-demo.md)。
 
+## 网页原图取证演示（本地、无需密钥）
+
+研究 CLI 支持 `--visual`：读取网页后按相关性选图，把图片字节、SHA-256 和视觉观察写入运行账本，简报通过证据编号引用本地图片。核心卖点场景是「网页换了图，旧报告依然能打开并核对它当时使用的证据」。
+
+一条命令跑通同址换图演示（要求 Node.js ≥ 24.9；使用仓库内置样例、模拟视觉模型和本地回环服务，不需要模型密钥或公网）：
+
+```bash
+npm run demo:visual
+```
+
+脚本会在系统临时目录生成两份账本，并输出可直接复制的命令。按它的输出操作即可：
+
+1. **打开两版简报**：输出里的「A 运行」路径打开 `report.md`（答对 2026-12-31），「B 运行」路径打开 `report.md`（答对 2027-03-01）。同一网页 URL、同一图片 URL，两次运行之间只替换了海报字节；两份报告各自的 `images/e1.png` 都保留当时的图片。
+2. **离线核验**：复制输出里的 `npm run research -- verify --task visual-demo --run <运行ID> --root <账本目录>`，从本地快照重建报告并核对图像文件与哈希（断网可用，报告与原文件一致）。
+3. **对比换图**：复制输出里的 `npm run research -- compare --task visual-demo --run-a <A> --run-b <B> --root <账本目录>`，应显示正文未变、图像发生变化。
+4. **损坏检测**：输出里的 `-corrupt` 副本中 `images/e1.png` 已故意损坏，对其运行 verify 会返回非零退出码并指出证据 e1；两个正式演示产物不受影响。
+
+> 演示用 `DSH_ALLOW_LOOPBACK=1` 放行本地回环服务，仅限本地演示；生产部署不设置该变量。
+
+真实网页读图使用真实视觉网关：在 `.env` 配置密钥后运行 `npm run research -- run --task-file <任务JSON> --root <账本> --visual`（跨域图片 CDN 用 `DSH_IMAGE_CDN_HOSTS` 加白名单）。真实网关验收与 xkcd 实测见[收尾验收](docs/research/closeout.md)与[真实页面记录](docs/research/phase2-live.md)，18 例离线固定场景评测见[固定场景结果](docs/research/visual-fixed-results.md)。
+
 ## 网站抓取
 
 运行 `npm run local` 并登录，点「网站抓取」，输入公开网站或栏目的网址。页面会显示进度，支持停止、继续、预览和下载 JSON。抓取结果归当前账号。要让助手回答，回到研究会话输入页面显示的「查询抓取任务 <任务ID>」。
