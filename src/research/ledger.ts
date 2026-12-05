@@ -21,7 +21,9 @@ export interface Ledger {
   saveClaims(taskId: string, runId: string, claims: readonly EvidenceClaim[]): Promise<void>
   loadClaims(taskId: string, runId: string): Promise<EvidenceClaim[]>
   saveAnswer(taskId: string, runId: string, answer: string): Promise<void>
+  loadAnswer(taskId: string, runId: string): Promise<string>
   saveReport(taskId: string, runId: string, report: string): Promise<void>
+  loadReport(taskId: string, runId: string): Promise<string>
   saveImageEvidence(taskId: string, runId: string, evidence: ImageEvidence, bytes: Buffer): Promise<void>
   loadImageEvidence(taskId: string, runId: string): Promise<ImageEvidence[]>
   loadImageFile(taskId: string, runId: string, file: string): Promise<Buffer>
@@ -94,7 +96,9 @@ export function createLedger(root: string): Ledger {
     async saveClaims(taskId, runId, claims) { await writeJson(join(runDir(taskId, runId), 'claims.json'), claims) },
     async loadClaims(taskId, runId) { return JSON.parse(await readFile(join(runDir(taskId, runId), 'claims.json'), 'utf8')) },
     async saveAnswer(taskId, runId, answer) { await writeText(join(runDir(taskId, runId), 'answer.md'), answer + '\n') },
+    async loadAnswer(taskId, runId) { return await readFile(join(runDir(taskId, runId), 'answer.md'), 'utf8') },
     async saveReport(taskId, runId, report) { await writeText(join(runDir(taskId, runId), 'report.md'), report) },
+    async loadReport(taskId, runId) { return await readFile(join(runDir(taskId, runId), 'report.md'), 'utf8') },
     async saveImageEvidence(taskId, runId, evidence, bytes) {
       assertResearchId(evidence.id)
       const dir = runDir(taskId, runId)
