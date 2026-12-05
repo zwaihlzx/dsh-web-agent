@@ -25,7 +25,8 @@
     "eval:summarize": "node evals/summarize.mjs",
     "data": "node src/data-cli.ts",
     "research": "node src/research-cli.ts",
-    "vision:probe": "node --env-file-if-exists=.env scripts/vision-probe.ts"
+    "vision:probe": "node --env-file-if-exists=.env scripts/vision-probe.ts",
+    "demo:visual": "DSH_ALLOW_LOOPBACK=1 node --env-file-if-exists=.env examples/visual-demo.ts"
   },
   "devDependencies": {
     "@stylistic/eslint-plugin": "5.10.0",

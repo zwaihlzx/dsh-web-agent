@@ -43,14 +43,18 @@ export function isPublicAddress(address: string, allowFakeIp = allowsFakeIp()): 
   return family === 6 && globalV6.check(address, 'ipv6') && !blocked.check(address, 'ipv6')
 }
 
-export function publicUrl(value: unknown, allowFakeIp = allowsFakeIp()): URL {
+export function publicUrl(value: unknown, allowFakeIp = allowsFakeIp(), allowLoopback = process.env.DSH_ALLOW_LOOPBACK === '1'): URL {
   if (typeof value !== 'string' || value.length > 2048) throw new Error('URL 必须是长度不超过 2048 的字符串')
   const url = new URL(value)
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port) {
-    throw new Error('只允许不带凭据的 http/https 标准端口 URL')
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('只允许不带凭据的 http/https URL')
   }
   const hostname = url.hostname.replace(/^\[|\]$/g, '')
-  if (hostname === 'localhost' || hostname.endsWith('.localhost') || (isIP(hostname) && !isPublicAddress(hostname, allowFakeIp))) {
+  const loopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1' || hostname.endsWith('.localhost')
+  // 仅本地演示/测试可显式放行回环地址与非标准端口；生产环境不设置 DSH_ALLOW_LOOPBACK。
+  if (loopback && !allowLoopback) throw new Error('禁止抓取本机、内网或保留地址')
+  if (!loopback && url.port) throw new Error('只允许不带凭据的 http/https 标准端口 URL')
+  if (!loopback && (hostname === 'localhost' || isIP(hostname) && !isPublicAddress(hostname, allowFakeIp))) {
     throw new Error('禁止抓取本机、内网或保留地址')
   }
   url.hash = ''
@@ -73,7 +77,11 @@ export interface ImageResponse {
   bytes: Buffer
 }
 
-async function resolvePublicHost(hostname: string, signal: AbortSignal, allowFakeIp: boolean) {
+async function resolvePublicHost(hostname: string, signal: AbortSignal, allowFakeIp: boolean, allowLoopback: boolean) {
+  // 本地演示/测试放行回环时直接固定地址，不做公网 DNS 校验。
+  if (allowLoopback && (hostname === '127.0.0.1' || hostname === '::1' || hostname === 'localhost' || hostname.endsWith('.localhost'))) {
+    return hostname.includes(':') ? { address: '::1', family: 6 } : { address: '127.0.0.1', family: 4 }
+  }
   let listener: ReturnType<typeof addAbortListener> | undefined
   const aborted = new Promise<never>((_resolve, reject) => {
     listener = addAbortListener(signal, () => reject(signal.reason))
@@ -96,7 +104,7 @@ export async function readPublicPage(value: string, signal: AbortSignal, allowFa
   const url = publicUrl(value, allowFakeIp)
   signal.throwIfAborted()
   const hostname = url.hostname.replace(/^\[|\]$/g, '')
-  const address = await resolvePublicHost(hostname, signal, allowFakeIp)
+  const address = await resolvePublicHost(hostname, signal, allowFakeIp, process.env.DSH_ALLOW_LOOPBACK === '1')
   const response = await new Promise<PageResponse & { location?: string }>((resolve, reject) => {
     // Pin the validated address so a second DNS lookup cannot redirect the connection to an internal host.
     const requestOptions = {
@@ -163,7 +171,7 @@ export async function readPublicImage(value: string, signal: AbortSignal, maxByt
   for (let hop = 0; ; hop++) {
     signal.throwIfAborted()
     const hostname = target.hostname.replace(/^\[|\]$/g, '')
-    const address = await resolvePublicHost(hostname, signal, allowsFakeIp())
+    const address = await resolvePublicHost(hostname, signal, allowsFakeIp(), process.env.DSH_ALLOW_LOOPBACK === '1')
     const response = await new Promise<{ status: number; contentType: string; location?: string; bytes: Buffer }>((resolve, reject) => {
       const requestOptions = {
         signal,
