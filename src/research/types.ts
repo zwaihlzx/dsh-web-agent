@@ -8,6 +8,15 @@ export interface RawPage {
 
 export interface SourceFragment { index: number; text: string }
 
+/** 网页快照内的候选图片（不含字节）。 */
+export interface ImageCandidate {
+  id: string
+  snapshotId: string
+  url: string
+  alt?: string
+  context?: string
+}
+
 export interface SourceSnapshot {
   id: string
   url: string
@@ -19,6 +28,28 @@ export interface SourceSnapshot {
   rendered?: true
   previewTruncated?: boolean
   fragments: SourceFragment[]
+  images?: ImageCandidate[]
+}
+
+export type VisionStatus = 'captured' | 'observed' | 'failed'
+
+/** 已捕获并（可能）识别的图像证据：字节落盘于 images/<id>.<ext>，账本只存元数据与观察。 */
+export interface ImageEvidence {
+  id: string
+  snapshotId: string
+  pageUrl: string
+  imageUrl: string
+  alt?: string
+  context?: string
+  capturedAt: string
+  mediaType: string
+  byteSize: number
+  sha256: string
+  file: string
+  visionStatus: VisionStatus
+  observation?: string
+  visionModel?: string
+  visionError?: string
 }
 
 export interface CitationRef { sourceId: string; location: number; quote: string }

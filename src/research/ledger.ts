@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { EvidenceClaim, ResearchRun, ResearchTask, SourceSnapshot } from './types.ts'
+import type { EvidenceClaim, ImageEvidence, ResearchRun, ResearchTask, SourceSnapshot } from './types.ts'
 
 export function assertResearchId(id: unknown): asserts id is string {
   if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id)) {
@@ -22,14 +22,17 @@ export interface Ledger {
   loadClaims(taskId: string, runId: string): Promise<EvidenceClaim[]>
   saveAnswer(taskId: string, runId: string, answer: string): Promise<void>
   saveReport(taskId: string, runId: string, report: string): Promise<void>
+  saveImageEvidence(taskId: string, runId: string, evidence: ImageEvidence, bytes: Buffer): Promise<void>
+  loadImageEvidence(taskId: string, runId: string): Promise<ImageEvidence[]>
+  loadImageFile(taskId: string, runId: string, file: string): Promise<Buffer>
   finishRun(taskId: string, runId: string, status: ResearchRun['status'], error?: string): Promise<void>
 }
 
-async function writeText(path: string, text: string): Promise<void> {
+async function writeAtom(path: string, data: string | Buffer): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   const temporary = path + '.' + randomUUID() + '.tmp'
   try {
-    await writeFile(temporary, text, 'utf8')
+    await writeFile(temporary, data)
     await rename(temporary, path)
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {})
@@ -38,7 +41,15 @@ async function writeText(path: string, text: string): Promise<void> {
 }
 
 function writeJson(path: string, value: unknown): Promise<void> {
-  return writeText(path, JSON.stringify(value, null, 2))
+  return writeAtom(path, JSON.stringify(value, null, 2))
+}
+
+function writeText(path: string, text: string): Promise<void> {
+  return writeAtom(path, text)
+}
+
+const imageExtensions: Record<string, string> = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
 }
 
 export function createLedger(root: string): Ledger {
@@ -84,6 +95,26 @@ export function createLedger(root: string): Ledger {
     async loadClaims(taskId, runId) { return JSON.parse(await readFile(join(runDir(taskId, runId), 'claims.json'), 'utf8')) },
     async saveAnswer(taskId, runId, answer) { await writeText(join(runDir(taskId, runId), 'answer.md'), answer + '\n') },
     async saveReport(taskId, runId, report) { await writeText(join(runDir(taskId, runId), 'report.md'), report) },
+    async saveImageEvidence(taskId, runId, evidence, bytes) {
+      assertResearchId(evidence.id)
+      const dir = runDir(taskId, runId)
+      await writeAtom(join(dir, evidence.file), bytes)
+      const manifest = join(dir, 'images', 'evidence.json')
+      const existing = await ledger.loadImageEvidence(taskId, runId).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return []
+        throw error
+      })
+      const byId = new Map(existing.map(item => [item.id, item]))
+      byId.set(evidence.id, evidence)
+      await writeJson(manifest, [...byId.values()])
+    },
+    async loadImageEvidence(taskId, runId) {
+      return JSON.parse(await readFile(join(runDir(taskId, runId), 'images', 'evidence.json'), 'utf8')) as ImageEvidence[]
+    },
+    async loadImageFile(taskId, runId, file) {
+      if (file.includes('..') || file.startsWith('/')) throw new Error('图像文件路径必须是运行目录内的相对路径')
+      return await readFile(join(runDir(taskId, runId), file))
+    },
     async finishRun(taskId, runId, status, error) {
       const run = await ledger.loadRun(taskId, runId)
       await ledger.saveRun({ ...run, status, error, finishedAt: new Date().toISOString() })
