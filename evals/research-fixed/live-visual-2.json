@@ -1,0 +1,8 @@
+{
+  "id": "live-visual-2",
+  "question": "打开 NASA 每日天文图（APOD）页面，观察该页展示的天文图片，描述图中可见内容，并回答图中是否存在明显文字。",
+  "sourceUrl": "https://apod.nasa.gov/apod/ap261201.html",
+  "searchLimit": 0,
+  "readLimit": 2,
+  "siteAllowlist": ["apod.nasa.gov", "nasa.gov"]
+}

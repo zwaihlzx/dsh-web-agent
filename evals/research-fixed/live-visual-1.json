@@ -1,0 +1,8 @@
+{
+  "id": "live-visual-1",
+  "question": "打开维基百科 2024 年美国总统选举页面中的总统选举结果图表，图中显示的选举人票获胜者是谁、获得多少张选举人票？以图表为准回答，并引用图像证据。",
+  "sourceUrl": "https://en.wikipedia.org/wiki/2024_United_States_presidential_election",
+  "searchLimit": 0,
+  "readLimit": 2,
+  "siteAllowlist": ["en.wikipedia.org"]
+}
