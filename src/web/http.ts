@@ -66,16 +66,20 @@ export interface PageResponse {
   pdf?: Buffer
 }
 
-export async function readPublicPage(value: string, signal: AbortSignal, allowFakeIp = allowsFakeIp()): Promise<PageResponse> {
-  const url = publicUrl(value, allowFakeIp)
-  signal.throwIfAborted()
-  const hostname = url.hostname.replace(/^\[|\]$/g, '')
+export interface ImageResponse {
+  url: string
+  status: number
+  contentType: string
+  bytes: Buffer
+}
+
+async function resolvePublicHost(hostname: string, signal: AbortSignal, allowFakeIp: boolean) {
   let listener: ReturnType<typeof addAbortListener> | undefined
   const aborted = new Promise<never>((_resolve, reject) => {
     listener = addAbortListener(signal, () => reject(signal.reason))
   })
-  let addresses
-  try { addresses = await Promise.race([lookup(hostname, { all: true }), aborted]) }
+  let addresses: { address: string; family: number }[]
+  try { addresses = (await Promise.race([lookup(hostname, { all: true }), aborted])) as { address: string; family: number }[] }
   finally { listener?.[Symbol.dispose]() }
   signal.throwIfAborted()
   const usePublicDns = process.env.DSH_DOH_FALLBACK === '1' && hostname.includes('.') && !isIP(hostname) &&
@@ -85,7 +89,14 @@ export async function readPublicPage(value: string, signal: AbortSignal, allowFa
     isIP(address) !== family || !isPublicAddress(address, !usePublicDns && allowFakeIp))) {
     throw new ToolExecutionError('address_blocked', 'DNS 解析包含非公网地址，已拒绝请求')
   }
-  const address = addresses.find(item => item.family === 4) ?? addresses[0]
+  return addresses.find(item => item.family === 4) ?? addresses[0]
+}
+
+export async function readPublicPage(value: string, signal: AbortSignal, allowFakeIp = allowsFakeIp()): Promise<PageResponse> {
+  const url = publicUrl(value, allowFakeIp)
+  signal.throwIfAborted()
+  const hostname = url.hostname.replace(/^\[|\]$/g, '')
+  const address = await resolvePublicHost(hostname, signal, allowFakeIp)
   const response = await new Promise<PageResponse & { location?: string }>((resolve, reject) => {
     // Pin the validated address so a second DNS lookup cannot redirect the connection to an internal host.
     const requestOptions = {
@@ -143,6 +154,66 @@ export async function readPublicPage(value: string, signal: AbortSignal, allowFa
     throw new ToolExecutionError('redirect_blocked', `跳转目标${error instanceof Error ? error.message : '无效'}`)
   }
   return { ...response, url: target.href }
+}
+
+/** 下载公开图片字节：DNS 固定 + 仅 jpeg/png/webp/gif + 大小限制 + 至多 3 跳跟随。 */
+export async function readPublicImage(value: string, signal: AbortSignal, maxBytes = 5_000_000): Promise<ImageResponse> {
+  const first = publicUrl(value)
+  let target = first
+  for (let hop = 0; ; hop++) {
+    signal.throwIfAborted()
+    const hostname = target.hostname.replace(/^\[|\]$/g, '')
+    const address = await resolvePublicHost(hostname, signal, allowsFakeIp())
+    const response = await new Promise<{ status: number; contentType: string; location?: string; bytes: Buffer }>((resolve, reject) => {
+      const requestOptions = {
+        signal,
+        agent: false,
+        autoSelectFamily: false,
+        lookup: (_host, _options, callback) => callback(null, address.address, address.family),
+        headers: { 'User-Agent': 'dsh-web-agent/1.0', Accept: 'image/png,image/jpeg,image/webp,image/gif', 'Accept-Encoding': 'identity' },
+      } satisfies RequestOptions & { autoSelectFamily: false }
+      const request = (target.protocol === 'https:' ? httpsRequest : httpRequest)(target, requestOptions, (incoming) => {
+        const status = incoming.statusCode ?? 0
+        const contentType = incoming.headers['content-type'] ?? ''
+        if (status >= 300 && status < 400 && incoming.headers.location) {
+          incoming.destroy()
+          resolve({ status, contentType, location: incoming.headers.location, bytes: Buffer.alloc(0) })
+          return
+        }
+        if (!/^image\/(?:jpeg|png|webp|gif)\b/i.test(contentType)) {
+          incoming.destroy()
+          reject(new ToolExecutionError('unsupported_content_type', '图片仅支持 jpeg/png/webp/gif，实际类型：' + (contentType || '未知')))
+          return
+        }
+        if (Number(incoming.headers['content-length'] ?? 0) > maxBytes) {
+          incoming.destroy()
+          reject(new ToolExecutionError('image_too_large', `图片超过 ${maxBytes / 1_000_000} MB 限制`))
+          return
+        }
+        const chunks: Buffer[] = []
+        let size = 0
+        incoming.on('error', reject)
+        incoming.on('data', (chunk: Buffer) => {
+          size += chunk.length
+          if (size > maxBytes) {
+            incoming.destroy(new ToolExecutionError('image_too_large', `图片超过 ${maxBytes / 1_000_000} MB 限制`))
+            return
+          }
+          chunks.push(chunk)
+        })
+        incoming.on('end', () => resolve({ status, contentType, bytes: Buffer.concat(chunks) }))
+      })
+      request.on('error', reject)
+      request.end()
+    })
+    if (!response.location) return { url: target.href, status: response.status, contentType: response.contentType, bytes: response.bytes }
+    if (hop >= 3) throw new ToolExecutionError('redirect_limit', `图片跳转超过 3 次，已停止：${response.location}`)
+    try {
+      target = publicUrl(new URL(response.location, target).href)
+    } catch (error) {
+      throw new ToolExecutionError('redirect_blocked', `跳转目标${error instanceof Error ? error.message : '无效'}`)
+    }
+  }
 }
 
 async function resolvePublicDns(hostname: string, signal: AbortSignal) {
