@@ -23,7 +23,7 @@ test('账本保存并读回任务、运行、快照和结论', async () => {
     await ledger.saveSnapshot('t1', run.id, snap)
     assert.deepEqual((await ledger.loadSnapshots('t1', run.id)).map(s => s.id), ['s1'])
 
-    await ledger.saveClaims('t1', run.id, [{ id: 'c1', statement: '结论', citations: [] }])
+    await ledger.saveClaims('t1', run.id, [{ id: 'c1', statement: '结论', basis: 'deficient', citations: [] }])
     assert.deepEqual((await ledger.loadClaims('t1', run.id)).map(c => c.statement), ['结论'])
 
     await ledger.finishRun('t1', run.id, 'done')
@@ -46,7 +46,7 @@ test('账本保存图像证据：文件落地 + evidence.json 可读回 + 哈希
       id: 'e1', snapshotId: 's1', pageUrl: 'https://a/p', imageUrl: 'https://a/poster.png',
       capturedAt: '2026-01-01T00:00:00Z', mediaType: 'image/png', byteSize: bytes.length,
       sha256: sha,
-      file: 'images/e1.png', visionStatus: 'captured',
+      file: 'images/e1.png', visionStatus: 'captured' as const,
     }
     await ledger.saveImageEvidence('t1', run.id, evidence, bytes)
     const loaded = await ledger.loadImageEvidence('t1', run.id)

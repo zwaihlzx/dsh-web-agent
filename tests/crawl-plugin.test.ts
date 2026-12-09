@@ -89,8 +89,8 @@ test('不存在的任务返回可读错误；参数校验拒绝非法 ID', async
   }
   const registrations: RegisteredTool[] = []
   plugin.apply({
-    registerTool: (tool) => { registrations.push(tool) },
-    registerSection: () => {},
+    registerTool: (tool) => { registrations.push(tool); return () => {} },
+    registerSection: () => () => {},
   })
   const tool = registrations.find(item => item.name === 'crawl_query')
   assert.ok(tool, '应注册 crawl_query')
@@ -105,8 +105,8 @@ test('插件同时注册工具与提示段', (t) => {
   const tools: string[] = []
   const sections: string[] = []
   plugin.apply({
-    registerTool: (tool) => { tools.push(tool.name) },
-    registerSection: (section) => { sections.push(section.name) },
+    registerTool: (tool) => { tools.push(tool.name); return () => {} },
+    registerSection: (section) => { sections.push(section.name); return () => {} },
   })
   assert.deepEqual(tools, ['crawl_query'])
   assert.deepEqual(sections, ['crawl'])

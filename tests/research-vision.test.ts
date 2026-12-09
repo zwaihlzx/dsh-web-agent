@@ -15,7 +15,7 @@ test('正常响应解析出观察文本，且图像以 data URL 发送', async (
   const result = await client.observe(Buffer.from([1, 2, 3]), 'image/png', '日期是多少', new AbortController().signal)
   assert.equal(result.text, '图中日期是 2026-12-31')
   assert.equal(result.error, undefined)
-  const body = JSON.parse(sentBody) as { messages: { content: { type: string; image_url?: { url: string } }[] }; model: string }
+  const body = JSON.parse(sentBody) as { messages: { content: { type: string; image_url?: { url: string } }[] }[]; model: string }
   assert.equal(body.model, 'm')
   const image = body.messages[0].content.find(c => c.type === 'image_url')
   assert.ok(image?.image_url?.url.startsWith('data:image/png;base64,'))

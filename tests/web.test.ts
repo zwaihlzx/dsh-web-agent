@@ -29,7 +29,7 @@ test('URL 与 IP 校验拒绝本机、私网、映射地址和非标准入口', 
     assert.equal(isPublicAddress(address), true, address)
   }
   for (const url of ['file:///tmp/a', 'http://localhost/a', 'http://foo.localhost/', 'http://127.1/', 'http://0x7f000001/', 'https://[::1]/', 'https://name:password@example.com/', 'https://example.com:8888/', 'https://example.com/' + 'a'.repeat(2050)]) {
-    assert.throws(() => publicUrl(url), undefined, url)
+    assert.throws(() => publicUrl(url), url)
   }
   assert.equal(publicUrl(pageUrl + '#section').href, pageUrl)
   assert.throws(() => publicUrl('https://example.com/' + '中'.repeat(300)), /规范化/)

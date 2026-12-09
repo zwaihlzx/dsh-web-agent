@@ -39,7 +39,7 @@ test('创建任务并逐条追加事件，恢复后校验完整', (t) => {
   assert.equal(restored.events.at(-1)?.payload.type, 'task/end')
   const result = restored.events[2].payload
   assert.equal(result.type === 'page/result' ? result.record.status : undefined, 'fetched')
-  assert.equal(result.type === 'page/result' ? result.record.content.title : undefined, '标题')
+  assert.equal(result.type === 'page/result' && result.record.status === 'fetched' ? result.record.content.title : undefined, '标题')
 })
 
 test('损坏的记录被拒绝：空行、坏 JSON、seq 不连续、非 task/start 开头', (t) => {

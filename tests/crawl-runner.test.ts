@@ -6,7 +6,7 @@ import test, { type TestContext } from 'node:test'
 import { crawlReportMarkdown, crawlView } from '../src/local-crawl-view.ts'
 import { CrawlRunner } from '../src/web/crawl/runner.ts'
 import { CrawlLog, createCrawlTask, loadCrawlTask } from '../src/web/crawl/store.ts'
-import { maxCrawlPages, type CrawlEvent } from '../src/web/crawl/types.ts'
+import { maxCrawlPages, type CrawlEvent, type FetchedPage } from '../src/web/crawl/types.ts'
 
 const scope = { entry: 'https://example.com/news/', includePrefixes: ['/news/'], excludePrefixes: [] }
 const budget = { maxPages: 10, maxDurationMs: 60_000, requestDelayMs: 1 }
@@ -137,7 +137,8 @@ test('robots 禁止：页面记 skipped(robots_disallow),不读正文', async (t
   const skippedResult = task.events
     .map(event => event.payload as Extract<CrawlEvent['payload'], { type: 'page/result' }>)
     .find(payload => payload.type === 'page/result' && payload.record.status === 'skipped')
-  assert.equal(skippedResult?.record.reason, 'robots_disallow')
+  const skipped = skippedResult?.record
+  assert.equal(skipped?.status === 'skipped' ? skipped.reason : undefined, 'robots_disallow')
   assert.equal(runner.progress.fetched, 0)
 })
 
@@ -477,10 +478,11 @@ test('中断恢复后正文、来源链接与去重状态保持一致', async (t
   assert.equal(requests.filter(url => url === copy).length, 1)
   assert.equal(requests.filter(url => url === real).length, 0)
   const records = task_records(directory, runner.id)
-  const copies = records.filter(record => record.status === 'fetched' && record.url === copy)
+  const copies = records.filter((record): record is FetchedPage => record.status === 'fetched' && record.url === copy)
   assert.equal(copies.length, 1)
-  assert.equal(copies[0].canonicalUrl, real)
-  assert.equal(copies[0].content.sourceUrl, copy)
+  const copyRecord = copies[0]!
+  assert.equal(copyRecord.canonicalUrl, real)
+  assert.equal(copyRecord.content.sourceUrl, copy)
   const original = records.find(record => record.url === real)
   assert.equal(original?.status, 'skipped')
   if (original?.status === 'skipped') assert.equal(original.reason, 'duplicate')

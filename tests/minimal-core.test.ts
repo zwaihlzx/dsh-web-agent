@@ -4,7 +4,8 @@ import test from 'node:test'
 import { Agent, OpenAICompatibleLlm, Session } from '../src/core/index.ts'
 import type { Llm, Message, ModelReply, ToolSpec } from '../src/core/index.ts'
 import { stripToolMarkup, ToolMarkupFilter } from '../src/core/agent-loop/index.ts'
-import { extractLinksTool, fetchPageTool } from '../src/core/tools/index.ts'
+import { extractLinksTool } from '../src/core/tools/index.ts'
+import { fetchPageTool } from '../examples/fetch-page.ts'
 import { withTruncationNotice } from '../src/cli.ts'
 
 class CrawlerScriptedLlm implements Llm {
@@ -274,8 +275,7 @@ test('下一轮模型历史清洗残留工具标记，原始会话记录保留',
   assert.equal(assistant?.content, '第一轮结论。')
   assert.equal(seen[1].some(message => /DSML/.test(message.content)), false)
   const stored = agent.session.snapshot()
-    .filter(event => event.payload.type === 'message')
-    .map(event => event.payload.message)
+    .flatMap(event => event.payload.type === 'message' ? [event.payload.message] : [])
     .find(message => message.role === 'assistant')
   assert.match(stored?.content ?? '', /DSML/)
 })

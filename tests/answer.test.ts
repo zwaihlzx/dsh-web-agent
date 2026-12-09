@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Session } from '../src/core/index.ts'
 import { auditAnswerCitations, citationSnapshot, enforceCitationLabels, formatCitationAudit, inspectAnswerEvidence, quotedAnswerFormat, sessionView } from '../src/local-session-view.ts'
-import { resolveCitation, splitTruncatedTail } from '../src/ui/answer.js'
+import { resolveCitation, splitTruncatedTail, type AnswerCitation } from '../src/ui/answer.js'
 import { pageJson } from '../src/web/content.ts'
 
 test('旧 PDF 记录保留回答和原文链接，缺少页码数据时标为未核实', async () => {
@@ -33,7 +33,7 @@ test('正文引用只用当轮来源及真实页码，摘要和失败不会冒�
     { url: pdf, status: 'read', pages: [2, 4] },
     { url: 'https://example.org/snippet', status: 'snippet' },
     { url: 'https://example.org/failed', status: 'error' },
-  ]
+  ] satisfies AnswerCitation[]
   assert.deepEqual(resolveCitation(pdf, '指南 · 第 4 页', citations), { label: '指南 · 第 4 页', href: pdf + '#page=4' })
   assert.equal(resolveCitation(pdf + '#page=9', '指南', citations).note, '页码未核实')
   assert.equal(resolveCitation(pdf + '#page=0', '指南', citations).href, undefined)
@@ -51,7 +51,7 @@ test('追问可引用此前已读来源及其跳转前地址，PDF 仍只认实�
   const citations = [
     { url: final, status: 'read', pages: [2], aliases: [requested], earlier: true },
     { url: 'https://example.org/fresh', status: 'read' },
-  ]
+  ] satisfies AnswerCitation[]
   assert.deepEqual(resolveCitation(requested, '指南', citations), { label: '指南', href: final, note: '此前已读' })
   assert.deepEqual(resolveCitation(final + '#page=2', '指南', citations), { label: '指南', href: final + '#page=2', note: '此前已读' })
   assert.equal(resolveCitation(final + '#page=3', '指南', citations).note, '页码未核实')
@@ -66,7 +66,7 @@ test('同一入口有歧义时不绑定 PDF，新旧文档各自核验页码', (
   const citations = [
     { url: oldPdf, status: 'read', pages: [1, 4], earlier: true },
     { url: newPdf, status: 'read', pages: [2], earlier: true },
-  ]
+  ] satisfies AnswerCitation[]
   assert.deepEqual(resolveCitation(oldPdf + '#page=4', '旧版第 4 页', citations), {
     label: '旧版第 4 页', href: oldPdf + '#page=4', note: '此前已读',
   })

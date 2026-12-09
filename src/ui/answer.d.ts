@@ -23,3 +23,5 @@ export function resolveCitation(
   label: string | undefined,
   citations: readonly AnswerCitation[],
 ): ResolvedCitation
+
+export function splitTruncatedTail(text: string): { body: string; tail: string }

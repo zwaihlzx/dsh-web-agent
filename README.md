@@ -142,7 +142,7 @@ web_fetch(url)    → 来源地址、标题、静态正文、截断标记
 
 保留原 `tools + systemPrompt` 用法及已有 5 个 core 测试。`npm run demo:core` 仍运行原本地抓取演示。
 
-注意：`src/core/tools/fetch-page.ts` 是为原本地课堂演示保留的工具，允许访问本机，不能用于公网抓取场景。新 CLI 通过 `src/web/plugin.ts` 的 `web` 插件**只注册** `web_search` 与 `web_fetch`。
+注意：`examples/fetch-page.ts` 是为原本地课堂演示保留的工具，允许访问本机，不能用于公网抓取场景。新 CLI 通过 `src/web/plugin.ts` 的 `web` 插件**只注册** `web_search` 与 `web_fetch`。
 
 ## 边界和限制
 
@@ -204,21 +204,20 @@ HTTPS 代理模式默认关闭自助注册。管理员可设置 `DSH_ALLOW_REGIS
 
 读取 PDF 需要 `pdftotext` 在 PATH 中；若已有独立的可执行文件，可用 `DSH_PDFTOTEXT=/实际路径/pdftotext npm run local` 启动。不配置它仍可搜索和读取普通网页。
 
-界面联调用 `/local-api.js`，导出与假接口同名的方法：
+界面联调用 `/local-api.js` 提供的以下方法：
 
 | 方法 | 请求 | 返回 |
 | --- | --- | --- |
 | `listSessions()` | `GET /api/sessions` | 按最近活动排列的会话摘要数组 |
 | `getSession(id)` | `GET /api/sessions/:id` | 完整会话 |
 | `createSession()` | `POST /api/sessions` | 新建的空会话 |
-| `sendMessage(id, question)` | `POST /api/sessions/:id/messages`，JSON `{ "content": "问题" }` | 回答完成后的完整会话 |
 | `streamMessage(id, question, onEvent)` | `POST /api/sessions/:id/messages/stream` | ndjson 进度流：`start`、`text`（回答增量）、`progress`、`result`/`error` |
 | `renameSession(id, title)` | `POST /api/sessions/:id/rename`，JSON `{ "content": "新标题" }` | `{ "renamed": true, "title": ... }` |
 | `deleteSession(id)` | `DELETE /api/sessions/:id` | `{ "deleted": true }` |
 
 会话包含 `messages`、`sources`、`tools`。网页把回答显示为段落、列表和表格，按回答生成时可用的来源核对 URL 和 PDF 页码。仅摘要或读取失败会另作标注；不验证引用是否充分支持结论。旧会话原文保留。未发送过消息的会话时间字段为 null。失败返回 `{ "error": "原因" }`；同一服务只运行一轮，避免重复写入。
 
-`sendMessage` 返回的 `usage.search` 和 `usage.read` 各含 `used` 与 `limit`，只统计本轮实际开始的尝试，超限拦截不计入。部分资料读取失败时，有回答仍返回 HTTP 200；`sources[].issue` 提供 `code` 和适合页面展示的 `message`，原始错误保留在 `tools[].error`。整轮执行失败时，接口返回 `error`、`code` 和本轮 `usage`；模型请求失败对应 `model_request_failed`，本轮超时对应 `turn_timeout`。旧会话仍可打开，不追算旧轮次用量。
+发送消息返回的 `usage.search` 和 `usage.read` 各含 `used` 与 `limit`，只统计本轮实际开始的尝试，超限拦截不计入。部分资料读取失败时，有回答仍返回 HTTP 200；`sources[].issue` 提供 `code` 和适合页面展示的 `message`，原始错误保留在 `tools[].error`。整轮执行失败时，接口返回 `error`、`code` 和本轮 `usage`；模型请求失败对应 `model_request_failed`，本轮超时对应 `turn_timeout`。旧会话仍可打开，不追算旧轮次用量。
 
 ## 本次改动范围
 

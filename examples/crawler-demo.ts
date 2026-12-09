@@ -1,7 +1,8 @@
 import { createServer } from 'node:http'
 import { Agent, Session } from '../src/core/index.ts'
 import type { Llm, Message, ModelReply } from '../src/core/index.ts'
-import { extractLinksTool, fetchPageTool } from '../src/core/tools/index.ts'
+import { extractLinksTool } from '../src/core/tools/index.ts'
+import { fetchPageTool } from './fetch-page.ts'
 
 const html = `<!doctype html>
 <html lang="zh-CN">
