@@ -63,10 +63,6 @@ export function renameSession(id, title) {
   return call(`${sessions}/${encodeURIComponent(id)}/rename`, 'POST', { content: title })
 }
 
-export function sendMessage(id, question) {
-  return call(`${sessions}/${encodeURIComponent(id)}/messages`, 'POST', { content: question })
-}
-
 export function stopMessage(id) {
   return call(`${sessions}/${encodeURIComponent(id)}/messages/stop`, 'POST')
 }

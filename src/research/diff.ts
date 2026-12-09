@@ -34,7 +34,7 @@ function imageKey(pageUrl: string, imageUrl: string): string {
 }
 
 /** 图像证据差异：URL 相同按 SHA-256 对比（换图也报变化）；某页仅一次运行采到图报「未采集」。 */
-export function diffImageEvidence(baseline: readonly ImageEvidence[], current: readonly ImageEvidence[]): ImageRunDiff {
+function diffImageEvidence(baseline: readonly ImageEvidence[], current: readonly ImageEvidence[]): ImageRunDiff {
   const before = new Map(baseline.map(image => [imageKey(image.pageUrl, image.imageUrl), image]))
   const after = new Map(current.map(image => [imageKey(image.pageUrl, image.imageUrl), image]))
   const diff: ImageRunDiff = { added: [], changed: [], removed: [], same: [], uncaptured: [] }

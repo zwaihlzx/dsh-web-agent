@@ -59,7 +59,7 @@ export interface PruneResult {
   skipped: Record<string, number>
 }
 
-export const dataDirectory = () => join(homedir(), '.dsh-web-agent')
+const dataDirectory = () => join(homedir(), '.dsh-web-agent')
 
 function directories(directory: string): string[] {
   try {
@@ -119,7 +119,7 @@ function crawlEnded(path: string): boolean | undefined {
   }
 }
 
-export function dataScopes(root = dataDirectory()): DataScope[] {
+function dataScopes(root = dataDirectory()): DataScope[] {
   const scopes: DataScope[] = [
     { kind: 'sessions', label: 'CLI 会话', directory: join(root, 'sessions') },
     { kind: 'sessions', label: '网页会话（owner）', directory: join(root, 'browser-sessions') },

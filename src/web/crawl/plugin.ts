@@ -1,6 +1,6 @@
 import type { AgentPlugin } from '../../core/index.ts'
 import { loadCrawlTask } from './store.ts'
-import type { CrawlEvent, PageRecord } from './types.ts'
+import type { PageRecord } from './types.ts'
 
 export interface CrawlPluginOptions {
   /** 任务目录（与 CLI 的 crawlsDirectory 一致）。 */

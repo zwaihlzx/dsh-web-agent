@@ -17,7 +17,7 @@ export interface AgentLoopOptions {
   requireAnswer?: boolean
 }
 
-export const FINAL_STEP_NOTE = '本轮工具调用额度已用尽，不再提供任何工具。请只输出最终回答；不要输出工具调用、工具名或调用标记。'
+const FINAL_STEP_NOTE = '本轮工具调用额度已用尽，不再提供任何工具。请只输出最终回答；不要输出工具调用、工具名或调用标记。'
 
 export async function runAgentTurn(
   options: AgentLoopOptions,

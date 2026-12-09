@@ -278,7 +278,7 @@ test('本地 API 创建、搜索和读取两类资料，重启后保留来源、
     assert.deepEqual(await (await first.get(sessionsPath)).json(), [])
     const adapter = await first.get('/local-api.js')
     assert.equal(adapter.headers.get('content-type'), 'text/javascript; charset=utf-8')
-    assert.match(await adapter.text(), /export function sendMessage/)
+    assert.match(await adapter.text(), /export async function streamMessage/)
     const created = await first.post(sessionsPath)
     assert.equal(created.status, 201)
     const empty = await created.json()
@@ -565,7 +565,7 @@ test('进度流持续返回真实步骤，结果沿用原格式，进度不含�
     ])
     const progressText = JSON.stringify(events.slice(0, -1))
     assert.doesNotMatch(progressText, /secret-query|example\.com|never-expose|正文|arguments|content/)
-    const result = events.at(-1)
+    const result = events.at(-1)!
     assert.equal(result.messages.at(-1).content, '最终回答')
     assert.deepEqual(result.usage, { search: { used: 1, limit: 4 }, read: { used: 1, limit: 5, succeeded: 1 } })
     assert.equal(result.sources[0].status, 'read')
@@ -596,10 +596,11 @@ test('只有实际开始的读取显示进度，参数错误和超预算调用�
     const response = await streamQuestion(server, `${sessionsPath}/${id}/messages`, '检查预算')
     const events = await readEvents(response)
     assert.deepEqual(events.filter(event => event.phase === 'read').map(event => event.index), [1, 2, 3, 4, 5])
-    assert.equal(events.at(-1).type, 'result')
-    assert.deepEqual(events.at(-1).usage.read, { used: 5, limit: 5, succeeded: 5 })
-    assert.equal(events.at(-1).tools[0].status, 'error')
-    assert.equal(events.at(-1).tools.at(-1).code, 'read_limit')
+    const last = events.at(-1)!
+    assert.equal(last.type, 'result')
+    assert.deepEqual(last.usage.read, { used: 5, limit: 5, succeeded: 5 })
+    assert.equal(last.tools[0].status, 'error')
+    assert.equal(last.tools.at(-1).code, 'read_limit')
   } finally {
     await server.close()
   }
@@ -643,8 +644,9 @@ test('读取中停止会取消后续工具，保留旧回答，收尾后可继�
     assert.equal(stopping.status, 200)
     assert.deepEqual(await stopping.json(), { stopping: true })
     const events = await eventsPromise
-    assert.equal(events.at(-1).type, 'error')
-    assert.equal(events.at(-1).code, 'turn_cancelled')
+    const last = events.at(-1)!
+    assert.equal(last.type, 'error')
+    assert.equal(last.code, 'turn_cancelled')
     assert(!reads.includes(second))
     assert.equal((await server.post(path + '/stop')).status, 409)
     const view = await (await server.get(`${sessionsPath}/${id}`)).json()
@@ -825,7 +827,7 @@ test('流式回答向前端转发文本增量，结果事件替换草稿', { tim
   try {
     const { id } = await (await server.post(sessionsPath)).json()
     const path = `${sessionsPath}/${id}/messages/stream`
-    const events: Array<{ type: string; text?: string }> = []
+    const events: Array<{ type: string; text?: string; messages?: Array<{ content: string }> }> = []
     const response = await fetch(server.origin + path, {
       method: 'POST',
       headers: { Cookie: server.cookie, Origin: server.origin, 'Content-Type': 'application/json' },

@@ -25,15 +25,18 @@ function pageTitle(html: string): string {
   return (title || toText(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1] ?? '')).slice(0, 200)
 }
 
-/** 日期识别：meta 时间 → time 标签。 */
-function findDate(html: string): string | undefined {
-  const timeProps = ['article:published_time', 'govuk:first-published-at', 'article:modified_time', 'og:updated_time']
-  const patterns = timeProps.flatMap(prop => [
+const dateProps = ['article:published_time', 'govuk:first-published-at', 'article:modified_time', 'og:updated_time']
+const datePatterns = [
+  ...dateProps.flatMap(prop => [
     new RegExp(`<meta\\b[^>]*?(?:property|name)\\s*=\\s*["']${prop}["'][^>]*?content\\s*=\\s*["']([^"']+)["']`, 'i'),
     new RegExp(`<meta\\b[^>]*?content\\s*=\\s*["']([^"']+)["'][^>]*?(?:property|name)\\s*=\\s*["']${prop}["']`, 'i'),
-  ])
-  patterns.push(/<time\b[^>]*?datetime\s*=\s*["']([^"']+)["']/i)
-  for (const pattern of patterns) {
+  ]),
+  /<time\b[^>]*?datetime\s*=\s*["']([^"']+)["']/i,
+]
+
+/** 日期识别：meta 时间 → time 标签。 */
+function findDate(html: string): string | undefined {
+  for (const pattern of datePatterns) {
     const value = pattern.exec(html)?.[1]?.trim()
     if (value && !Number.isNaN(Date.parse(value))) return new Date(value).toISOString()
   }
@@ -98,6 +101,7 @@ export function extractPageContent(html: string, pageUrl: string): PageContent {
   const cleaned = prepare(html)
   const title = pageTitle(cleaned)
   const main = isolateMain(cleaned)
+  const publishedAt = findDate(cleaned)
   const text = toText(main
     .replace(/<(?:br|\/p|\/div|\/h[1-6]|\/li|\/section|\/article)\b[^>]*>/gi, '\n'))
     .slice(0, 20_000)
@@ -106,7 +110,7 @@ export function extractPageContent(html: string, pageUrl: string): PageContent {
     text,
     sourceUrl: pageUrl,
     section: findSection(cleaned, pageUrl),
-    ...(findDate(cleaned) ? { publishedAt: findDate(cleaned) } : {}),
+    ...(publishedAt ? { publishedAt } : {}),
     tables: extractTables(main),
     attachments: extractAttachments(cleaned, pageUrl),
   }

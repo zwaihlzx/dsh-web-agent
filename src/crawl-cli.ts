@@ -2,7 +2,7 @@ import { pathToFileURL } from 'node:url'
 import { CrawlRunner } from './web/crawl/runner.ts'
 import { crawlsDirectory, loadCrawlTask } from './web/crawl/store.ts'
 import { terminalText } from './cli.ts'
-import { maxCrawlPages, type CrawlEvent, type CrawlScopeSpec } from './web/crawl/types.ts'
+import { maxCrawlPages, type CrawlScopeSpec } from './web/crawl/types.ts'
 
 function usage(): void {
   console.log(`用法：

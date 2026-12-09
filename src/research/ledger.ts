@@ -50,10 +50,6 @@ function writeText(path: string, text: string): Promise<void> {
   return writeAtom(path, text)
 }
 
-const imageExtensions: Record<string, string> = {
-  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif',
-}
-
 export function createLedger(root: string): Ledger {
   const taskDir = (id: string) => {
     assertResearchId(id)
