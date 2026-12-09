@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { strictQuoteMatchesIn } from '../web/quote.ts'
 import type { ClaimBasis, EvidenceClaim, ImageEvidence, SourceSnapshot, VerifiedCitation, VerifiedClaim } from './types.ts'
 
-export function verifyClaim(claim: EvidenceClaim & { basis?: ClaimBasis }, snapshots: ReadonlyMap<string, SourceSnapshot>): VerifiedClaim {
+export function verifyClaim(claim: Omit<EvidenceClaim, 'basis'> & { basis?: ClaimBasis }, snapshots: ReadonlyMap<string, SourceSnapshot>): VerifiedClaim {
   const basis: ClaimBasis = claim.basis ?? 'quoted'
   const citations: VerifiedCitation[] = claim.citations.map((ref) => {
     const snapshot = snapshots.get(ref.sourceId)

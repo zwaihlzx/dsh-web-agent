@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -17,8 +18,8 @@ test('简报列出结论、核验状态和原文证据，未核实显示原因',
   const run: ResearchRun = { id: 'r1', taskId: 't1', startedAt: '', model: 'm', promptVersion: 'v1', status: 'done', searchQueries: [], fetches: [] }
   const snap: SourceSnapshot = { id: 's1', url: 'https://a/x', title: '标题', kind: 'html', fetchedAt: '', contentHash: 'abc', fragments: [{ index: 1, text: '原文片段' }] }
   const claims: VerifiedClaim[] = [
-    { id: 'c1', statement: '已核实结论', citations: [{ sourceId: 's1', location: 1, quote: '原文片段', url: 'https://a/x', status: 'matched' }] },
-    { id: 'c2', statement: '编造结论', citations: [{ sourceId: 's1', location: 1, quote: '不存在', url: 'https://a/x', status: 'not_found', reason: '找不到逐字引文' }] },
+    { id: 'c1', statement: '已核实结论', basis: 'quoted', citations: [{ sourceId: 's1', location: 1, quote: '原文片段', url: 'https://a/x', status: 'matched' }] },
+    { id: 'c2', statement: '编造结论', basis: 'quoted', citations: [{ sourceId: 's1', location: 1, quote: '不存在', url: 'https://a/x', status: 'not_found', reason: '找不到逐字引文' }] },
   ]
   const md = renderReport(run, task, [snap], claims)
   assert.match(md, /已核实结论/)
@@ -93,7 +94,7 @@ test('research-cli verify 写出可核查 report.md', async () => {
     await ledger.saveTask({ id: 't1', question: '问题', searchLimit: 4, readLimit: 5 })
     const run = await ledger.startRun('t1')
     await ledger.saveSnapshot('t1', run.id, { id: 's1', url: 'https://a/s1', title: 's1', kind: 'html', fetchedAt: '', contentHash: 'h', fragments: [{ index: 1, text: '原文片段' }] })
-    await ledger.saveClaims('t1', run.id, [{ id: 'c1', statement: '结论', citations: [{ sourceId: 's1', location: 1, quote: '原文片段' }] }])
+    await ledger.saveClaims('t1', run.id, [{ id: 'c1', statement: '结论', basis: 'quoted', citations: [{ sourceId: 's1', location: 1, quote: '原文片段' }] }])
     await ledger.finishRun('t1', run.id, 'done')
     await ledger.saveTask({ id: 't1', question: '新问题', searchLimit: 1, readLimit: 1 })
     const cli = fileURLToPath(new URL('../src/research-cli.ts', import.meta.url))
@@ -113,6 +114,53 @@ test('research-cli verify 写出可核查 report.md', async () => {
   }
 })
 
+test('verify 文本引文失配退出非零且报告仍可读', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'rcli-'))
+  try {
+    const ledger = createLedger(root)
+    await ledger.saveTask({ id: 't1', question: '问题', searchLimit: 4, readLimit: 5 })
+    const run = await ledger.startRun('t1')
+    await ledger.saveSnapshot('t1', run.id, { id: 's1', url: 'https://a/s1', title: 's1', kind: 'html', fetchedAt: '', contentHash: 'h', fragments: [{ index: 1, text: '原文片段' }] })
+    await ledger.saveClaims('t1', run.id, [{ id: 'c1', statement: '结论', basis: 'quoted', citations: [{ sourceId: 's1', location: 1, quote: '不存在的引文' }] }])
+    await ledger.finishRun('t1', run.id, 'done')
+    const cli = fileURLToPath(new URL('../src/research-cli.ts', import.meta.url))
+    const failed = spawnSync(process.execPath, [cli, 'verify', '--task', 't1', '--run', run.id, '--root', root], { encoding: 'utf8' })
+    assert.equal(failed.status, 1)
+    assert.match(failed.stderr, /引文核验未通过/)
+    assert.match(failed.stderr, /report\.md/)
+    const report = await readFile(join(root, 't1', 'runs', run.id, 'report.md'), 'utf8')
+    assert.match(report, /未核实：找不到逐字引文/)
+    assert.match(report, /不存在的引文/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('verify 图像证据损坏仍退出非零（现有行为回归）', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'rcli-'))
+  try {
+    const ledger = createLedger(root)
+    await ledger.saveTask({ id: 't1', question: '问题', searchLimit: 4, readLimit: 5 })
+    const run = await ledger.startRun('t1')
+    const bytes = Buffer.from('actual-image-bytes')
+    const other = Buffer.from('some-other-bytes')
+    await ledger.saveImageEvidence('t1', run.id, {
+      id: 'e1', snapshotId: 's1', pageUrl: 'https://a/p', imageUrl: 'https://a/p.png',
+      capturedAt: '', mediaType: 'image/png', byteSize: bytes.length,
+      sha256: createHash('sha256').update(other).digest('hex'),
+      file: 'images/e1.png', visionStatus: 'observed', observation: '图中日期',
+    }, bytes)
+    await ledger.saveClaims('t1', run.id, [{ id: 'c1', statement: '结论', basis: 'quoted', citations: [{ sourceId: 'e1', location: 1, quote: '图中日期', kind: 'image' }] }])
+    await ledger.finishRun('t1', run.id, 'done')
+    const cli = fileURLToPath(new URL('../src/research-cli.ts', import.meta.url))
+    const failed = spawnSync(process.execPath, [cli, 'verify', '--task', 't1', '--run', run.id, '--root', root], { encoding: 'utf8' })
+    assert.equal(failed.status, 1)
+    assert.match(failed.stderr, /e1/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('报告明确标出零证据并链接到 PDF 实际页码', () => {
   const task: ResearchTask = { id: 't1', question: '报名', searchLimit: 0, readLimit: 1 }
   const run: ResearchRun = { id: 'r1', taskId: 't1', startedAt: '', model: '', promptVersion: '', status: 'done', searchQueries: [], fetches: [] }
@@ -121,10 +169,10 @@ test('报告明确标出零证据并链接到 PDF 实际页码', () => {
     pdf: { pages: [{ page: 3, text: '报名详见官网' }, { page: 4, text: '审核时间另行通知' }] },
   }, 's1')
   source.previewTruncated = false
-  const claims = [
+  const claims: VerifiedClaim[] = [
     verifyClaim({ id: 'c1', statement: '报名方式', citations: [{ sourceId: 's1', location: 3, quote: '报名详见官网' }] }, new Map([[source.id, source]])),
     verifyClaim({ id: 'c2', statement: '错误页码', citations: [{ sourceId: 's1', location: 4, quote: '报名详见官网' }] }, new Map([[source.id, source]])),
-    { id: 'c3', statement: '缺少引文', citations: [] },
+    { id: 'c3', statement: '缺少引文', basis: 'deficient', citations: [] },
     verifyClaim({ id: 'c4', statement: '超出页数', citations: [{ sourceId: 's1', location: 9, quote: '报名详见官网' }] }, new Map([[source.id, source]])),
     verifyClaim({ id: 'c5', statement: '未知来源', citations: [{ sourceId: 'unknown', location: 2, quote: '报名详见官网' }] }, new Map()),
   ]
@@ -175,7 +223,7 @@ test('简报渲染图像证据节与图像引文，损坏时标注证据编号',
   const images = [{
     id: 'e1', snapshotId: 's1', pageUrl: 'https://a/p', imageUrl: 'https://a/p.png',
     capturedAt: '2026-01-01T00:00:00Z', mediaType: 'image/png', byteSize: 3, sha256: 'abc123',
-    file: 'images/e1.png', visionStatus: 'observed', observation: '图中日期 2026-12-31', visionModel: 'mock',
+    file: 'images/e1.png', visionStatus: 'observed' as const, observation: '图中日期 2026-12-31', visionModel: 'mock',
   }]
   const claims: VerifiedClaim[] = [{
     id: 'c1', statement: '截止日期 2026-12-31', basis: 'quoted', citations: [{
@@ -199,7 +247,7 @@ test('简报渲染图像证据节与图像引文，损坏时标注证据编号',
 test('diffRuns 报告图像换图与未采集', () => {
   const image = (sha256: string) => ({
     id: 'e1', snapshotId: 's1', pageUrl: 'https://x/1', imageUrl: 'https://x/p.png',
-    capturedAt: '', mediaType: 'image/png', byteSize: 1, sha256, file: 'images/e1.png', visionStatus: 'observed',
+    capturedAt: '', mediaType: 'image/png', byteSize: 1, sha256, file: 'images/e1.png', visionStatus: 'observed' as const,
   })
   const diff = diffRuns([], [], [image('aaa')], [image('bbb')])
   assert.deepEqual(diff.images?.changed, ['https://x/1\u0000https://x/p.png'])

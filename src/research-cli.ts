@@ -82,13 +82,21 @@ async function main(): Promise<void> {
   if (command === 'verify') {
     const run = await ledger.loadRun(task, values.run as string)
     if (run.status !== 'done') throw new Error('只能重新核验已完成的运行：' + run.id)
+    // 报告先写入：无论核验结果如何，report.md 都会落盘，再按核验结果决定退出码。
     const claims = await writeRunReport(ledger, run)
-    const citations = claims.flatMap(claim => claim.citations.filter(citation => citation.citationKind === 'image'))
-    const broken = citations.filter(citation => citation.status !== 'image_verified')
+    const reportPath = resolve(root, task, 'runs', run.id, 'report.md')
+    const citations = claims.flatMap(claim => claim.citations)
+    const broken = citations.filter(citation =>
+      citation.citationKind === 'image' ? citation.status !== 'image_verified' : citation.status !== 'matched')
     if (broken.length) {
-      throw new Error('图像引用核验未通过：' + [...new Set(broken.map(citation => citation.reason ?? citation.sourceId))].join('；'))
+      const reasons = [...new Set(broken.map(citation => citation.reason ?? citation.sourceId))].join('；')
+      throw new Error('引文核验未通过：' + reasons + '。报告已写入 ' + reportPath)
     }
-    if (citations.length) console.log('图像引用 ' + citations.length + ' 条，文件、哈希与观察引文核验通过')
+    if (citations.length) {
+      console.log('引文核验通过：' + citations.length + ' 条引文均能在快照或图像证据中定位（核验通过不代表事实正确）。报告：' + reportPath)
+    } else {
+      console.log('没有需要核验的引文（结论均为证据不足）。报告：' + reportPath)
+    }
     return
   }
 
