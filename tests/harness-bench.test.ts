@@ -63,6 +63,8 @@ test('Runner 从其他目录启动终端入口，执行搜索并提交脱敏的�
   assert.equal(stats.review, 'not_needed')
   assert.equal(stats.modelCalls, 2)
   assert.deepEqual(stats.readErrorCodes, [])
+  assert.ok(stats.answerBytes > 0)
+  assert.ok(stats.traceBytes > 0)
   const result = JSON.parse(done.stdout)
   assert.match(result.answer, /测试答案/)
   assert.deepEqual(result.outputs, [])

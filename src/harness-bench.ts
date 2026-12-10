@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parseEnv } from 'node:util'
 import { benchModelSteps, createBenchReview } from './bench-review.ts'
 import { terminalText, withTruncationNotice } from './cli.ts'
@@ -93,6 +94,8 @@ async function main() {
     requireAnswer: true,
   })
   let answered = false
+  let answerBytes = 0
+  let traceBytes = 0
   try {
     const raw = await agent.run(prompt, signal)
     const events = agent.session.snapshot()
@@ -100,11 +103,16 @@ async function main() {
     const answer = redact(terminalText([withTruncationNotice(result.answer, agent.session), formatAnswerEvidence(result.evidence)]
       .filter(Boolean).join('\n\n')))
     const traceData = traceRows(events).map((row, seq) => safeJson({ seq, ...row })).join('\n') + '\n'
-    if (Buffer.byteLength(answer) > 1024 ** 2 || Buffer.byteLength(traceData) + 2 > 4 * 1024 ** 2) {
+    answerBytes = Buffer.byteLength(answer)
+    traceBytes = Buffer.byteLength(traceData)
+    if (answerBytes > 1024 ** 2 || traceBytes + 2 > 4 * 1024 ** 2) {
       throw new Error('答案或轨迹超过 Runner 的大小限制')
     }
     const trace = resolve('dsh-bench-trace.jsonl')
     await writeFile(trace, traceData, { mode: 0o600, flag: 'wx' })
+    // 默认落盘一份脱敏 trace 副本到项目内，供本地分析（不依赖 Runner 是否清理临时目录）。
+    const traceCopy = fileURLToPath(new URL(`../evals/results/latest-trace-${Date.now()}.jsonl`, import.meta.url))
+    await writeFile(traceCopy, traceData, { mode: 0o600 }).catch(() => {})
     console.log(JSON.stringify({ answer, outputs: [], trace }))
     answered = true
   } finally {
@@ -119,15 +127,18 @@ async function main() {
       successfulReads: events.filter(({ payload }) => payload.type === 'tool/end' && payload.call.name === 'web_fetch').length,
       toolErrors: events.filter(({ payload }) => payload.type === 'tool/error').length,
       readErrorCodes,
+      answerBytes,
+      traceBytes,
       truncated: end?.type === 'turn/end' && end.truncated === true,
     })
     agent.dispose()
     console.error(`[dsh-bench] ${diagnostic}`)
-    if (process.env.DSH_BENCH_DIAGNOSTICS) {
-      await appendFile(process.env.DSH_BENCH_DIAGNOSTICS, diagnostic + '\n', { mode: 0o600 }).catch(() => {
-        console.error('[dsh-bench] 无法保存本地诊断记录')
-      })
-    }
+    // 默认落盘到项目内固定文件，避免 Runner 隔离环境变量时诊断丢失；显式设置 DSH_BENCH_DIAGNOSTICS 时仍用指定路径。
+    const diagnosticsPath = process.env.DSH_BENCH_DIAGNOSTICS
+      ?? fileURLToPath(new URL('../evals/results/latest-diagnostics.jsonl', import.meta.url))
+    await appendFile(diagnosticsPath, diagnostic + '\n', { mode: 0o600 }).catch(() => {
+      console.error('[dsh-bench] 无法保存本地诊断记录')
+    })
   }
 }
 

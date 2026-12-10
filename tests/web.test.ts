@@ -211,7 +211,7 @@ test('搜索结果输出带 hint，正文候选不受影响', async () => {
   assert.equal(result.results[1].hint, undefined)
 })
 
-test('搜索取回八条再去重到三条，缓存命中不重复请求也不扣次数', async () => {
+test('搜索去重维基语言变体并拒绝本机地址，缓存命中不重复请求也不扣次数', async () => {
   let calls = 0
   const payload = { results: [
     { title: '甲', url: 'https://zh.wikipedia.org/zh/甲', content: 'a' },
@@ -232,6 +232,12 @@ test('搜索取回八条再去重到三条，缓存命中不重复请求也不�
   assert.equal(await search.execute({ query: ' 甲 ' }, context()), raw)
   assert.equal(calls, 1)
   await search.execute({ query: '乙' }, context())
+})
+
+test('搜索去重后最多返回五条不同来源', async () => {
+  const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => Response.json({ results: Array.from({ length: 7 }, (_, index) => ({ title: String(index), url: `https://example.com/${index}`, content: String(index) })) }) })
+  const output = JSON.parse(await search.execute({ query: '多来源' }, context()))
+  assert.equal(output.results.length, 5)
 })
 
 test('搜索支持 timeRange，透传 time_range 并按时间条件区分缓存', async () => {
