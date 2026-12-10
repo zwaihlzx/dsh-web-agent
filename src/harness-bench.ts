@@ -117,6 +117,12 @@ async function main() {
     answered = true
   } finally {
     const events = agent.session.snapshot()
+    // 超时/中断的题不会走到写完整 trace 的代码，这里补一份 partial trace 落盘，消灭观测盲区。
+    if (!answered && events.length) {
+      const partialData = traceRows(events).map((row, seq) => safeJson({ seq, ...row })).join('\n') + '\n'
+      const partialPath = fileURLToPath(new URL(`../evals/results/latest-trace-${Date.now()}-partial.jsonl`, import.meta.url))
+      await writeFile(partialPath, partialData, { mode: 0o600 }).catch(() => {})
+    }
     const end = events.at(-1)?.payload
     const readErrorCodes = [...new Set(events
       .filter(({ payload }) => payload.type === 'tool/error' && payload.call.name === 'web_fetch')
