@@ -7,7 +7,7 @@ function usage(): void {
   npm run search -- --json "关键词"
 选项：
   --json   输出完整 JSON；默认输出标题、链接和摘要
-每个关键词单独查询，最多返回五条不同来源。需要在 .env 中配置 TAVILY_API_KEY。`)
+每个关键词单独查询，最多返回三条不同来源。需要在 .env 中配置 TAVILY_API_KEY。`)
 }
 
 async function main(): Promise<void> {

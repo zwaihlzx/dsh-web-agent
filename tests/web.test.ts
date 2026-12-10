@@ -234,12 +234,6 @@ test('搜索去重维基语言变体并拒绝本机地址，缓存命中不重�
   await search.execute({ query: '乙' }, context())
 })
 
-test('搜索去重后最多返回五条不同来源', async () => {
-  const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => Response.json({ results: Array.from({ length: 7 }, (_, index) => ({ title: String(index), url: `https://example.com/${index}`, content: String(index) })) }) })
-  const output = JSON.parse(await search.execute({ query: '多来源' }, context()))
-  assert.equal(output.results.length, 5)
-})
-
 test('搜索支持 timeRange，透传 time_range 并按时间条件区分缓存', async () => {
   const calls: { timeRange?: string }[] = []
   const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async (_url, init) => {

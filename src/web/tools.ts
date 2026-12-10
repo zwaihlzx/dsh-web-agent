@@ -11,7 +11,7 @@ const maxRedirects = 3
 const readTimeoutMs = 15_000
 const searchTimeoutMs = 15_000
 const searchRequestLimit = 8
-const searchResultLimit = 5
+const searchResultLimit = 3
 const searchCacheTtlMs = 120_000
 
 type EvidenceRead = ReadEvidence & { savePreview?: (truncated: boolean) => Promise<void> }
@@ -46,7 +46,7 @@ export function createWebTools(options: {
   let renderUsed = false
   return [{
     name: 'web_search',
-    description: `搜索公开网页，返回最多五条标题、链接和摘要。摘要不代表已读取正文。每轮最多进行 ${limits.search} 次实际搜索；额度用完后不要再调用此工具。问题带明确时间范围或需要最新资料时，用 timeRange 限定结果。`,
+    description: `搜索公开网页，返回最多三条标题、链接和摘要。摘要不代表已读取正文。每轮最多进行 ${limits.search} 次实际搜索；额度用完后不要再调用此工具。问题带明确时间范围或需要最新资料时，用 timeRange 限定结果。`,
     parameters: { type: 'object', properties: { query: { type: 'string', description: '具体的搜索关键词' }, timeRange: { type: 'string', enum: ['day', 'week', 'month', 'year'], description: '可选，限定结果时间范围：day=近一天、week=近一周、month=近一月、year=近一年。问题带明确时间范围或需要最新资料时使用。' } }, required: ['query'], additionalProperties: false },
     async execute(args, context) {
       if (typeof args.query !== 'string' || !args.query.trim() || args.query.length > 500) {
