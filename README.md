@@ -71,6 +71,21 @@ npm run search -- --json "关键词"       # 完整 JSON
 
 联网运行会使用搜索和模型 API 额度；没有自动重试。密钥保存在自己的环境或 `.env`，不要放进代码、截图或提交记录。
 
+## Harness Bench 参赛终端入口
+
+这是 WebSearch Bench 的单题终端入口，不需要 Web UI，也不上传项目源码。先按平台的 [Runner 下载](https://bench.ainami.tech:3071/#docs/download) 和 [认证说明](https://bench.ainami.tech:3071/#docs/login) 操作。终端登录时使用私有 User ID，不要截屏或发到聊天里。
+
+在项目目录执行（Node.js ≥ 24.9，`harness-bench` 已加入 `PATH`）：
+
+```bash
+chmod +x src/harness-bench.ts
+harness-bench run --data-id websearch-bench@v1 -- "$PWD/src/harness-bench.ts"
+```
+
+Runner 提供每道题的模型地址与临时凭据；入口沿用已有 `web_search` 和 `web_fetch`，搜索凭据从 `TAVILY_API_KEY` 环境变量或项目的 `.env` 读取，不使用普通 CLI 的模型密钥或模型名。每题从独立工作目录执行，Runner 读取并提交答案和脱敏后的 JSONL 轨迹；不上传无关本地文件。此入口按文本网页搜索题设计，保留原始题目与链接交给模型，不直接解析图片或其他附件。搜索会耗用 Tavily 额度。
+
+参赛入口只对精确数字、日期或多问项等高风险题复核一次；只有能补一个具体证据缺口才多做一次搜索或读取，仍共用每题 4 次搜索、5 次读取和 120 秒总时限。补查失败保留初稿。诊断输出到 stderr，可在跑分前执行 `export DSH_BENCH_DIAGNOSTICS="$HOME/dsh-bench-diagnostics.jsonl"`，在本机额外保存每题耗时、工具次数、补查情况和截断标记，不包含题面、答案或凭据。
+
 ## 真实评测（可选，付费）
 
 `evals/` 固定了 20 道真实网页研究题，用于比较提示词、搜索或抓取改动前后的效果。它不属于 `npm test`，只有手动执行才会调用付费 API：

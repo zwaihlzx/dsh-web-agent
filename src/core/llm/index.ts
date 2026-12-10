@@ -3,7 +3,7 @@ import type { JsonSchema, Llm, Message, ModelReply, ToolCall } from '../types.ts
 export interface OpenAICompatibleOptions {
   apiKey: string
   baseUrl?: string
-  model?: string
+  model?: string | null
   timeoutMs?: number
   maxTokens?: number
 }
@@ -22,14 +22,14 @@ export class InvalidToolArgumentsError extends Error {
 export class OpenAICompatibleLlm implements Llm {
   private readonly apiKey: string
   private readonly baseUrl: string
-  private readonly model: string
+  private readonly model: string | undefined
   private readonly timeoutMs: number
   private readonly maxTokens: number
 
   constructor(options: OpenAICompatibleOptions) {
     this.apiKey = options.apiKey
     this.baseUrl = (options.baseUrl ?? 'https://api.deepseek.com/v1').replace(/\/$/, '')
-    this.model = options.model ?? 'deepseek-chat'
+    this.model = options.model === undefined ? 'deepseek-chat' : options.model ?? undefined
     this.timeoutMs = options.timeoutMs ?? 60_000
     this.maxTokens = options.maxTokens ?? 2500
   }
