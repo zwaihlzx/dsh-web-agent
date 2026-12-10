@@ -28,6 +28,7 @@ export function createWebTools(options: {
   limits?: { search: number; read: number }
   allowHosts?: string[]
   renderer?: { allowHosts: string[]; fetch?: typeof fetch; timeoutMs?: number }
+  dedupeUnavailable?: boolean
 }): AgentTool[] {
   const searchFetch = options.searchFetch ?? fetch
   const readPage = options.readPage ?? readPublicPage
@@ -39,6 +40,8 @@ export function createWebTools(options: {
   const robotsCacheTtlMs = 5 * 60_000
   // Only exact URLs already rejected by robots are short-circuited; other paths still get their own check.
   const disallowedUrls = new Map<string, number>()
+  // 参赛入口专用：本题内重复的 robots 无法确认地址短路，避免反复浪费预算（无 TTL、不按域名、不当作明确禁止）。
+  const unavailableUrls = new Set<string>()
   const robotsTimeout = Math.min(5_000, readTimeout)
   let searches = 0
   let pages = 0
@@ -99,6 +102,9 @@ export function createWebTools(options: {
       if (disallowedAt !== undefined && Date.now() - disallowedAt < robotsCacheTtlMs) {
         throw new ToolExecutionError('site_blocked', 'robots.txt 已明确禁止该地址，本次不再重复读取')
       }
+      if (options.dedupeUnavailable && unavailableUrls.has(url.href)) {
+        throw new ToolExecutionError('site_rules_unavailable', '刚才无法确认该地址的 robots 规则，建议换用其他来源，本次不再重复读取')
+      }
       if (pages >= limits.read) throw new ToolExecutionError('read_limit', `网页读取次数已达上限 ${limits.read}`)
       pages++
       options.onAttempt?.('read')
@@ -109,6 +115,10 @@ export function createWebTools(options: {
       } catch (error) {
         if (timeout.aborted && !context.signal.aborted) {
           throw new ToolExecutionError('read_timeout', `读取超过 ${readTimeout / 1000} 秒，已停止`)
+        }
+        // 统一记录原始请求 URL：跳转后失败也记回原始地址，第二次请求原始地址直接短路。
+        if (options.dedupeUnavailable && !signal.aborted && error instanceof ToolExecutionError && error.code === 'site_rules_unavailable') {
+          unavailableUrls.add(url.href)
         }
         throw error
       }

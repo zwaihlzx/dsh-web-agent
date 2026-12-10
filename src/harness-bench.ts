@@ -89,7 +89,7 @@ async function main() {
   )
   const agent = new Agent({
     llm: model,
-    plugins: [webPlugin({ apiKey: tavily, onAttempt: (kind) => { attempts[kind]++ } })],
+    plugins: [webPlugin({ apiKey: tavily, onAttempt: (kind) => { attempts[kind]++ }, dedupeUnavailable: true })],
     maxSteps: benchModelSteps,
     requireAnswer: true,
   })
