@@ -408,6 +408,7 @@ test('资料部分失败时保留回答，超限拦截不增加本轮用量', { 
     ] }
   } }, {
     apiKey: 'fixture',
+    duckDuckGo: async () => [],
     searchFetch: async () => {
       searches++
       return Response.json({ results: [] })

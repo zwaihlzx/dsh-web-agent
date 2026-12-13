@@ -85,3 +85,75 @@ test('初稿已截断时不额外补查，留给诊断识别', async () => {
   assert.deepEqual(await model.complete(initial), truncated)
   assert.deepEqual(model.stats, { modelCalls: 1, review: 'draft_truncated' })
 })
+
+for (const hasRelevantCandidate of [true, false]) {
+  const scenario = hasRelevantCandidate ? '两次搜索后先试读，首次读取失败后仍能补搜作答' : '前两次候选偏题时仍能定向补搜作答'
+  test(scenario, async () => {
+    const attempts = { search: 0, read: 0 }
+    const actions: string[] = []
+    const originalPrompt = '以可读正文核实事实。'
+    const firstSource = 'https://news.example.com/trip'
+    const verifiedSource = 'https://docs.example.org/record'
+    const webTools = createWebTools({
+      apiKey: 'fixture',
+      onAttempt: (kind) => { attempts[kind]++ },
+      searchFetch: async (_url, init) => {
+        const { query } = JSON.parse(String(init?.body)) as { query: string }
+        actions.push(`search:${query}`)
+        if (query === '补查实际旅客人数') {
+          return Response.json({ results: [{ url: verifiedSource, title: '实载记录', content: '公布了实际人数' }] })
+        }
+        return Response.json({ results: [hasRelevantCandidate
+          ? { url: firstSource, title: '行程报道', content: '提及本次行程的实际人数' }
+          : { url: 'https://info.example.net/schedule', title: '行程时刻表', content: '只有发车时间' }] })
+      },
+      readPage: async (url) => {
+        if (url === 'https://news.example.com/robots.txt') {
+          actions.push('read:首选')
+          return { url, status: 503, contentType: 'text/plain', text: '' }
+        }
+        if (url.endsWith('/robots.txt')) return { url, status: 404, contentType: 'text/plain', text: '' }
+        actions.push('read:备选')
+        return { url, status: 200, contentType: 'text/plain', text: '实际搭载 128 名旅客。' }
+      },
+    })
+    const question = '根据公开资料核实行程的旅客人数。'
+    const searchFor = (id: string, query: string): ModelReply => ({
+      toolCalls: [{ id, name: 'web_search', arguments: { query } }],
+    })
+    const read = (id: string, url: string): ModelReply => ({
+      toolCalls: [{ id, name: 'web_fetch', arguments: { url } }],
+    })
+    const llm = createBenchReview({
+      async complete(input) {
+        const system = input.messages.find(message => message.role === 'system')?.content ?? ''
+        assert.ok(system.includes(originalPrompt))
+        const needsChoice = attempts.search === 2 && attempts.read === 0
+        assert.equal(system.includes('已有两次实际搜索'), needsChoice)
+        if (attempts.search < 2) return searchFor(`search-${attempts.search}`, `初查 ${attempts.search + 1}`)
+
+        const latest = input.messages.findLast(message => message.role === 'tool')?.content ?? ''
+        if (latest.startsWith('Error:')) return searchFor('recovery', '补查实际旅客人数')
+        const result = JSON.parse(latest) as { text?: string; results?: { url: string; title: string }[] }
+        if (result.text) return { content: result.text }
+        if (needsChoice) {
+          assert.match(system, /从已有摘要中.*选择.*正文/)
+          assert.match(system, /缺失事实.*定向搜索/)
+          const candidate = result.results?.find(item => item.title === '行程报道')
+          return candidate ? read('first-read', candidate.url) : searchFor('recovery', '补查实际旅客人数')
+        }
+        assert.ok(result.results?.[0])
+        return read('final-read', result.results[0].url)
+      },
+    }, question, attempts, performance.now() + 120_000)
+    const agent = new Agent({ llm, tools: webTools, systemPrompt: originalPrompt })
+    assert.equal(await agent.run(question, signal), '实际搭载 128 名旅客。')
+    assert.deepEqual(actions, [
+      'search:初查 1', 'search:初查 2',
+      ...(hasRelevantCandidate ? ['read:首选'] : []),
+      'search:补查实际旅客人数', 'read:备选',
+    ])
+    assert.deepEqual(attempts, { search: 3, read: hasRelevantCandidate ? 2 : 1 })
+    assert.equal(llm.stats.modelCalls, hasRelevantCandidate ? 6 : 5)
+  })
+}

@@ -80,9 +80,10 @@ const options = parseArgs(process.argv.slice(2))
 const apiKey = process.env.DEEPSEEK_API_KEY?.trim()
 const model = process.env.DEEPSEEK_MODEL?.trim()
 const tavilyKey = process.env.TAVILY_API_KEY?.trim()
+const serperKey = process.env.SERPER_API_KEY?.trim()
 const renderHosts = (process.env.DSH_RENDER_HOSTS ?? '').split(',').map(value => value.trim()).filter(Boolean)
-if (!apiKey || !model || !tavilyKey) {
-  throw new Error('缺少 DEEPSEEK_API_KEY、DEEPSEEK_MODEL 或 TAVILY_API_KEY；请按 .env.example 配置后重试')
+if (!apiKey || !model || (!tavilyKey && !serperKey)) {
+  throw new Error('缺少 DEEPSEEK_API_KEY、DEEPSEEK_MODEL，以及 TAVILY_API_KEY 或 SERPER_API_KEY；请按 .env.example 配置后重试')
 }
 
 const questionFile = readFileSync(options.file)
@@ -220,7 +221,7 @@ for (const [index, { id, question }] of selected.entries()) {
       },
     },
     plugins: [
-      webPlugin({ apiKey: tavilyKey, ...(renderHosts.length ? { renderer: { allowHosts: renderHosts } } : {}) }),
+      webPlugin({ apiKey: tavilyKey, serperApiKey: serperKey, ...(renderHosts.length ? { renderer: { allowHosts: renderHosts } } : {}) }),
       crawlPlugin({ directory: options.crawlDir, structured: true }),
     ],
     session,

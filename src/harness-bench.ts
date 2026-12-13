@@ -10,7 +10,7 @@ import type { SessionEvent } from './core/types.ts'
 import { formatAnswerEvidence, inspectAnswerEvidence } from './local-session-view.ts'
 import { webPlugin } from './web/plugin.ts'
 
-async function loadRunnerConfig(): Promise<string> {
+async function loadRunnerConfig(): Promise<{ tavily: string; serper?: string }> {
   const config = await readFile(new URL('../.env', import.meta.url), 'utf8').catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return ''
     throw error
@@ -20,9 +20,10 @@ async function loadRunnerConfig(): Promise<string> {
   if (process.env.DSH_DOH_FALLBACK === undefined && env.DSH_DOH_FALLBACK !== undefined) {
     process.env.DSH_DOH_FALLBACK = env.DSH_DOH_FALLBACK
   }
-  const key = (process.env.TAVILY_API_KEY ?? env.TAVILY_API_KEY)?.trim()
-  if (!key) throw new Error('缺少 TAVILY_API_KEY，请设置环境变量或项目目录下的 .env')
-  return key
+  const tavily = (process.env.TAVILY_API_KEY ?? env.TAVILY_API_KEY)?.trim()
+  const serper = (process.env.SERPER_API_KEY ?? env.SERPER_API_KEY)?.trim()
+  if (!tavily && !serper) throw new Error('缺少 TAVILY_API_KEY 或 SERPER_API_KEY，请设置环境变量或项目目录下的 .env')
+  return { tavily: tavily ?? '', serper }
 }
 
 function traceRows(events: readonly SessionEvent[]) {
@@ -77,8 +78,9 @@ async function main() {
   if (baseUrl?.protocol !== 'https:' || baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash) {
     throw new Error('Runner 模型地址须使用 HTTPS，且不能包含凭据、查询参数或片段')
   }
-  const tavily = await loadRunnerConfig()
+  const { tavily, serper } = await loadRunnerConfig()
   hide(tavily)
+  hide(serper ?? '')
   const attempts = { search: 0, read: 0 }
   const start = performance.now()
   const timeoutMs = 120_000
@@ -89,7 +91,7 @@ async function main() {
   )
   const agent = new Agent({
     llm: model,
-    plugins: [webPlugin({ apiKey: tavily, onAttempt: (kind) => { attempts[kind]++ }, dedupeUnavailable: true })],
+    plugins: [webPlugin({ apiKey: tavily, serperApiKey: serper, onAttempt: (kind) => { attempts[kind]++ }, dedupeUnavailable: true })],
     maxSteps: benchModelSteps,
     requireAnswer: true,
   })
@@ -113,7 +115,9 @@ async function main() {
     // 默认落盘一份脱敏 trace 副本到项目内，供本地分析（不依赖 Runner 是否清理临时目录）。
     const traceCopy = fileURLToPath(new URL(`../evals/results/latest-trace-${Date.now()}.jsonl`, import.meta.url))
     await writeFile(traceCopy, traceData, { mode: 0o600 }).catch(() => {})
-    console.log(JSON.stringify({ answer, outputs: [], trace }))
+    // Escape angle brackets in the payload so page text cannot terminate the Runner's result block.
+    const payload = JSON.stringify({ answer, outputs: [], trace }).replaceAll('<', '\\u003c')
+    console.log(`<hb_result>\n${payload}\n</hb_result>`)
     answered = true
   } finally {
     const events = agent.session.snapshot()

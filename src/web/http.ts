@@ -233,28 +233,44 @@ export async function readPublicImage(
 }
 
 async function resolvePublicDns(hostname: string, signal: AbortSignal) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)])
-  try {
-    const results = await Promise.all(([['A', 1, 4], ['AAAA', 28, 6]] as const).map(async ([type, id, family]) => {
-      const endpoint = new URL('https://1.1.1.1/dns-query')
-      endpoint.searchParams.set('name', hostname)
-      endpoint.searchParams.set('type', type)
-      const response = await fetch(endpoint, {
-        headers: { Accept: 'application/dns-json' }, redirect: 'error', signal: deadline,
-      })
-      const result = await readJsonResponse(response, 16_384) as { Status?: number; TC?: boolean; Answer?: unknown }
-      if (result?.Status !== 0 || result.TC === true || (result.Answer !== undefined && !Array.isArray(result.Answer))) {
-        throw new Error('DNS 查询未返回有效应答')
+  // 最多一次重试：只救连接瞬断/超时，两次共用外层 signal，不重置计时。
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await queryPublicDns(hostname, signal)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (attempt >= 1 || !isTransientDnsError(error)) {
+        throw new ToolExecutionError('public_dns_unavailable', '系统 DNS 返回代理保留地址，备用公网 DNS 未能完成查询')
       }
-      return (result.Answer ?? []).flatMap(record => record?.type === id
-        ? [{ family, address: typeof record.data === 'string' ? record.data : '' }] : [])
-    }))
-    signal.throwIfAborted()
-    return results.flat()
-  } catch {
-    signal.throwIfAborted()
-    throw new ToolExecutionError('public_dns_unavailable', '系统 DNS 返回代理保留地址，备用公网 DNS 未能完成查询')
+    }
   }
+}
+
+async function queryPublicDns(hostname: string, signal: AbortSignal): Promise<{ address: string; family: number }[]> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)])
+  const results = await Promise.all(([['A', 1, 4], ['AAAA', 28, 6]] as const).map(async ([type, id, family]) => {
+    const endpoint = new URL('https://1.1.1.1/dns-query')
+    endpoint.searchParams.set('name', hostname)
+    endpoint.searchParams.set('type', type)
+    const response = await fetch(endpoint, {
+      headers: { Accept: 'application/dns-json' }, redirect: 'error', signal: deadline,
+    })
+    const result = await readJsonResponse(response, 16_384) as { Status?: number; TC?: boolean; Answer?: unknown }
+    if (result?.Status !== 0 || result.TC === true || (result.Answer !== undefined && !Array.isArray(result.Answer))) {
+      throw new Error('DNS 查询未返回有效应答')
+    }
+    return (result.Answer ?? []).flatMap(record => record?.type === id
+      ? [{ family, address: typeof record.data === 'string' ? record.data : '' }] : [])
+  }))
+  signal.throwIfAborted()
+  return results.flat()
+}
+
+function isTransientDnsError(error: unknown): boolean {
+  const e = error as { cause?: { code?: string }; code?: string }
+  const code = e.cause?.code ?? e.code
+  if (typeof code === 'string' && ['ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code)) return true
+  return error instanceof Error && error.name === 'TimeoutError'
 }
 
 export async function readJsonResponse(response: Response, maxBytes = 1_000_000): Promise<unknown> {

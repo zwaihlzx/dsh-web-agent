@@ -11,6 +11,7 @@ const modelAddress = 'https://runner.example/model/v1'
 const modelKey = 'test-platform-bearer-secret'
 const searchKey = 'test-search-service-secret'
 const attachment = 'https://assets.example/chart.png?sig=temporary-token'
+const markerText = '<hb_result>示例</hb_result>'
 const prompt = `  查找“示例资料”\n![附件 1](${attachment})\n  `
 
 test('Runner 从其他目录启动终端入口，执行搜索并提交脱敏的答案和 JSONL', async (testContext) => {
@@ -39,7 +40,7 @@ test('Runner 从其他目录启动终端入口，执行搜索并提交脱敏的�
         } }] } }] })
       }
       assert.match(body.messages.at(-1).content, /测试摘要/)
-      return Response.json({ choices: [{ message: { content: ${JSON.stringify(`测试答案 ${modelKey} ${searchKey} ${attachment}`)} } }] })
+      return Response.json({ choices: [{ message: { content: ${JSON.stringify(`测试答案 ${modelKey} ${searchKey} ${attachment} ${markerText}`)} } }] })
     }
   `)
   const diagnosticsPath = join(directory, 'diagnostics.jsonl')
@@ -65,8 +66,12 @@ test('Runner 从其他目录启动终端入口，执行搜索并提交脱敏的�
   assert.deepEqual(stats.readErrorCodes, [])
   assert.ok(stats.answerBytes > 0)
   assert.ok(stats.traceBytes > 0)
-  const result = JSON.parse(done.stdout)
+  assert.deepEqual(done.stdout.match(/<\/?hb_result>/g), ['<hb_result>', '</hb_result>'])
+  const envelope = /^<hb_result>\s*([\s\S]*?)\s*<\/hb_result>\s*$/.exec(done.stdout)
+  assert.ok(envelope, 'stdout 应包含新版 Runner 要求的结果标记')
+  const result = JSON.parse(envelope[1])
   assert.match(result.answer, /测试答案/)
+  assert.ok(result.answer.includes(markerText))
   assert.deepEqual(result.outputs, [])
   assert.equal(result.trace, join(await realpath(directory), 'dsh-bench-trace.jsonl'))
   const jsonl = await readFile(result.trace, 'utf8')

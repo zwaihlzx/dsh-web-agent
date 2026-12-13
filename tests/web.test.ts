@@ -9,7 +9,7 @@ import { terminalText } from '../src/cli.ts'
 import { extractPage, pageJson, robotsAllows } from '../src/web/content.ts'
 import { isPublicAddress, publicUrl, readJsonResponse, readPublicPage } from '../src/web/http.ts'
 import { createWebTools } from '../src/web/tools.ts'
-import { dedupeResults, searchCandidateHint, searchResultKey } from '../src/web/search-results.ts'
+import { dedupeResults, duckDuckGoSearch, searchCandidateHint, searchResultKey } from '../src/web/search-results.ts'
 import { ToolExecutionError } from '../src/core/tools/execution-error.ts'
 
 const context = () => ({ signal: new AbortController().signal })
@@ -158,14 +158,16 @@ test('搜索校验参数、发送固定预算请求，过滤危险链接并限�
   assert.equal(calls, 4)
 })
 
-test('搜索无结果、HTTP 错误、格式错误和缺少密钥明确处理', async () => {
-  const [empty] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => Response.json({ results: [] }) })
+test('搜索空结果降级 DuckDuckGo，HTTP 错误、格式错误和缺少密钥明确处理', async () => {
+  const [empty] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => Response.json({ results: [] }), duckDuckGo: async () => [] })
   assert.deepEqual(JSON.parse(await empty.execute({ query: 'Agent' }, context())).results, [])
   const [missing] = createWebTools({ apiKey: '' })
   await assert.rejects(missing.execute({ query: 'Agent' }, context()), /TAVILY_API_KEY/)
-  for (const response of [new Response('private-response', { status: 401 }), Response.json({ wrong: [] }), Response.json(null)]) {
-    const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => response })
-    await assert.rejects(search.execute({ query: 'Agent' }, context()), /HTTP 401|results/)
+  const [auth] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => new Response('private', { status: 401 }), duckDuckGo: async () => [] })
+  await assert.rejects(auth.execute({ query: 'Agent' }, context()), /HTTP 401/)
+  for (const response of [Response.json({ wrong: [] }), Response.json(null)]) {
+    const [search] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => response, duckDuckGo: async () => [] })
+    assert.deepEqual(JSON.parse(await search.execute({ query: 'Agent' }, context())).results, [])
   }
 })
 
@@ -322,7 +324,7 @@ test('搜索按状态码分类错误，5xx 重试一次后恢复', async () => {
   const [flaky] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => {
     calls++
     return calls === 1 ? new Response('down', { status: 503 }) : Response.json({ results: [] })
-  } })
+  }, duckDuckGo: async () => [] })
   assert.deepEqual(JSON.parse(await flaky.execute({ query: '甲' }, context())).results, [])
   assert.equal(calls, 2)
   const [down] = createWebTools({ apiKey: 'fixture-key', searchFetch: async () => new Response('', { status: 502 }) })
@@ -829,4 +831,38 @@ test('DSH_FAKE_IP_RANGE=1 仅放行 198.18.0.0/15,其余保留段仍拒绝', { t
   await probe(undefined, false)
   // 声明代理环境:仅 fake-ip 段放行,其余保留段(SSRF 后门)仍拒绝
   await probe('1', true)
+})
+
+test('DuckDuckGo 备用搜索解析标题和真实 URL', async (t) => {
+  const html = [
+    '<div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Farticle&amp;rut=abc">标题一</a></div>',
+    '<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fother.com%2Fx&amp;rut=def">标题二 &amp; 副标题</a></div>',
+  ].join('')
+  t.mock.method(globalThis, 'fetch', async () => new Response(html))
+  const results = await duckDuckGoSearch('测试', new AbortController().signal)
+  assert.deepEqual(results.map(r => r.url), ['https://example.com/article', 'https://other.com/x'])
+  assert.deepEqual(results.map(r => r.title), ['标题一', '标题二 & 副标题'])
+})
+
+test('候选都读失败后，换 DuckDuckGo 重搜补充备选', async () => {
+  const searchFetch = async () => Response.json({ results: [
+    { title: 'A1', url: 'https://news.example.com/a1', content: 'a' },
+    { title: 'A2', url: 'https://news.example.com/a2', content: 'a2' },
+  ] })
+  const duckDuckGo = async () => [{ title: 'B', url: 'https://other.example.com/b', snippet: '' }]
+  const readPage = async (url: string) => {
+    const u = new URL(url)
+    if (u.hostname === 'news.example.com' && u.pathname === '/robots.txt') return { url, status: 503, contentType: 'text/plain', text: '' }
+    return { url, status: 200, contentType: 'text/html', text: '<title>正文</title><p>正文</p>' }
+  }
+  const [search, fetchTool] = createWebTools({ apiKey: 'fixture', searchFetch, duckDuckGo, readPage, dedupeUnavailable: true })
+
+  const first = JSON.parse(await search.execute({ query: 'q' }, context()))
+  assert.deepEqual(first.results.map((r: { title: string }) => r.title), ['A1', 'A2'])
+
+  await assert.rejects(fetchTool.execute({ url: 'https://news.example.com/a1' }, context()),
+    (e: Error) => (e as { code?: string }).code === 'site_rules_unavailable')
+
+  const second = JSON.parse(await search.execute({ query: 'q2' }, context()))
+  assert.ok(second.results.some((r: { url: string }) => r.url.includes('other.example.com')), '应补充 DDG 的备选 B')
 })

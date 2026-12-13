@@ -8,6 +8,11 @@ export const benchModelSteps = 8
 type Attempts = Record<keyof typeof webLimits, number>
 type Completion = Parameters<Llm['complete']>[0]
 
+const firstReadInstruction = '本题已有两次实际搜索，尚未尝试读取正文。' +
+  '如果能从已有摘要中找到直接支持待核实事实的候选，请选择一条读取正文。' +
+  '如果候选都不相关且仍有搜索额度，请围绕缺失事实做一次定向搜索。' +
+  '有合适候选时，优先把最后一次搜索留给读取失败后的补查。'
+
 const reviewInstruction = '复核原始问题与初稿：逐项核对是否答全，尤其是精确数字、日期、单位、原始出处。' +
   '只有发现一个可用新证据弥补的明确缺口才调用一个工具，有合适来源优先读取正文。' +
   '不要重复查询或读取，也不要补查并不影响答案的细节。无需补查时只写 KEEP，不要重写答案。'
@@ -33,6 +38,7 @@ function usableEvidence(message: Message | undefined, name: string): boolean {
 export function createBenchReview(llm: Llm, question: string, attempts: Attempts, deadline: number) {
   const stats = { modelCalls: 0, review: 'not_needed' }
   const highRisk = isHighRisk(question)
+  let promptedForFirstRead = false
   let pending: { draft: ModelReply; call: ToolCall } | undefined
 
   function request(input: Completion): Promise<ModelReply> {
@@ -76,7 +82,16 @@ export function createBenchReview(llm: Llm, question: string, attempts: Attempts
         return draft
       }
 
-      const draft = await request(input)
+      let draftInput = input
+      if (!promptedForFirstRead && attempts.search >= 2 && attempts.read === 0 && input.tools.some(tool => tool.name === 'web_fetch')) {
+        promptedForFirstRead = true
+        const [first, ...rest] = input.messages
+        const messages: Message[] = first?.role === 'system'
+          ? [{ ...first, content: `${first.content}\n\n${firstReadInstruction}` }, ...rest]
+          : [{ role: 'system', content: firstReadInstruction }, ...input.messages]
+        draftInput = { ...input, messages }
+      }
+      const draft = await request(draftInput)
       if (!highRisk || !draft.content || draft.toolCalls?.length || !stripToolMarkup(draft.content).trim()) return draft
       if (draft.finishReason === 'length') {
         stats.review = 'draft_truncated'

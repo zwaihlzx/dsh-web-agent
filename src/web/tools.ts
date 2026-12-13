@@ -4,7 +4,7 @@ import { ToolExecutionError } from '../core/tools/execution-error.ts'
 import { extractPage, pagePreview, robotsAllows, type ReadEvidence } from './content.ts'
 import { extractPdf } from './pdf.ts'
 import { publicUrl, readJsonResponse, readPublicPage, readTextResponse, type PageResponse } from './http.ts'
-import { dedupeResults, searchCandidateHint, type SearchResult } from './search-results.ts'
+import { dedupeResults, duckDuckGoSearch, hostOf, searchCandidateHint, serperSearch, type SearchResult } from './search-results.ts'
 
 export const webLimits = { search: 4, read: 5 } as const
 const maxRedirects = 3
@@ -29,8 +29,12 @@ export function createWebTools(options: {
   allowHosts?: string[]
   renderer?: { allowHosts: string[]; fetch?: typeof fetch; timeoutMs?: number }
   dedupeUnavailable?: boolean
+  duckDuckGo?: typeof duckDuckGoSearch
+  serperApiKey?: string
+  serper?: typeof serperSearch
 }): AgentTool[] {
   const searchFetch = options.searchFetch ?? fetch
+  const ddgSearch = options.duckDuckGo ?? duckDuckGoSearch
   const readPage = options.readPage ?? readPublicPage
   const readTimeout = options.readTimeoutMs ?? readTimeoutMs
   const limits = options.limits ?? webLimits
@@ -42,6 +46,8 @@ export function createWebTools(options: {
   const disallowedUrls = new Map<string, number>()
   // 参赛入口专用：本题内重复的 robots 无法确认地址短路，避免反复浪费预算（无 TTL、不按域名、不当作明确禁止）。
   const unavailableUrls = new Set<string>()
+  // 记录读取失败的站点，用于「候选都失败时换源重搜」。
+  const failedHosts = new Set<string>()
   const robotsTimeout = Math.min(5_000, readTimeout)
   let searches = 0
   let pages = 0
@@ -55,7 +61,7 @@ export function createWebTools(options: {
       if (typeof args.query !== 'string' || !args.query.trim() || args.query.length > 500) {
         throw new Error('query 必须是 1–500 字符的非空字符串')
       }
-      if (!options.apiKey.trim()) throw new Error('缺少 TAVILY_API_KEY')
+      if (!options.apiKey.trim() && !options.serperApiKey?.trim()) throw new Error('缺少 TAVILY_API_KEY 或 SERPER_API_KEY')
       const query = args.query.trim()
       const timeRange = args.timeRange as string | undefined
       if (timeRange !== undefined && !['day', 'week', 'month', 'year'].includes(timeRange)) {
@@ -68,17 +74,7 @@ export function createWebTools(options: {
       if (searches >= limits.search) throw new ToolExecutionError('search_limit', `搜索次数已达上限 ${limits.search}`)
       searches++
       options.onAttempt?.('search')
-      const data = await requestSearch(query, context.signal, timeRange) as { results?: unknown }
-      if (!data || !Array.isArray(data.results)) throw new Error('搜索响应缺少 results 数组')
-      const candidates: SearchResult[] = []
-      for (const item of data.results.slice(0, searchRequestLimit)) {
-        if (!item || typeof item !== 'object') continue
-        const row = item as Record<string, unknown>
-        try {
-          const url = publicUrl(row.url).href
-          candidates.push({ title: String(row.title ?? '').slice(0, 200), url, snippet: String(row.content ?? '').slice(0, 900) })
-        } catch { /* Ignore invalid search URLs; DNS is checked again before fetching. */ }
-      }
+      const candidates = await collectCandidates(query, context.signal, timeRange)
       const value = JSON.stringify({
         query,
         ...(timeRange ? { timeRange } : {}),
@@ -120,10 +116,68 @@ export function createWebTools(options: {
         if (options.dedupeUnavailable && !signal.aborted && error instanceof ToolExecutionError && error.code === 'site_rules_unavailable') {
           unavailableUrls.add(url.href)
         }
+        if (options.dedupeUnavailable && !signal.aborted && error instanceof ToolExecutionError &&
+          (error.code === 'site_rules_unavailable' || error.code === 'site_blocked')) {
+          failedHosts.add(hostOf(url.href))
+        }
         throw error
       }
     },
   }]
+
+  // 搜索并组装候选：Tavily 主源；额度用尽或空结果时用 Serper（若配置）补足；仍空则降级 DuckDuckGo。
+  async function collectCandidates(query: string, signal: AbortSignal, timeRange?: string): Promise<SearchResult[]> {
+    let candidates: SearchResult[] = []
+    // Tavily 主源；认证失败直接抛，其余（额度/限流/服务错误）交给后续源兜底。
+    try {
+      const data = await requestSearch(query, signal, timeRange) as { results?: unknown }
+      const items = Array.isArray(data?.results) ? data.results : []
+      for (const item of items.slice(0, searchRequestLimit)) {
+        if (!item || typeof item !== 'object') continue
+        const row = item as Record<string, unknown>
+        try {
+          const url = publicUrl(row.url).href
+          candidates.push({ title: String(row.title ?? '').slice(0, 200), url, snippet: String(row.content ?? '').slice(0, 900) })
+        } catch { /* Ignore invalid search URLs; DNS is checked again before fetching. */ }
+      }
+    } catch (error) {
+      if (error instanceof ToolExecutionError && error.code === 'search_auth_failed') throw error
+      // 没有 Serper 兜底时，保留原有错误抛出语义（限流/服务不可用/额度）。
+      if (!options.serperApiKey?.trim()) throw error
+    }
+    // Serper 补充源：合并去重，补 Tavily 覆盖不到的中文/B 站内容。
+    const serper = options.serper ?? serperSearch
+    if (options.serperApiKey?.trim()) {
+      try {
+        for (const item of await serper(query, options.serperApiKey.trim(), signal)) {
+          try {
+            candidates.push({ title: item.title, url: publicUrl(item.url).href, snippet: item.snippet })
+          } catch { /* ignore invalid URLs */ }
+        }
+      } catch { /* Serper 失败时保留 Tavily 结果 */ }
+    }
+    // 仍无候选 → DuckDuckGo 兜底。
+    if (candidates.length === 0) {
+      for (const item of await ddgSearch(query, signal)) {
+        try {
+          candidates.push({ title: item.title, url: publicUrl(item.url).href, snippet: item.snippet })
+        } catch { /* ignore invalid URLs */ }
+      }
+      return candidates
+    }
+    // 已有读失败站点时，把可读的 DDG 候选前置。
+    if (options.dedupeUnavailable && failedHosts.size > 0) {
+      const ddgCandidates: SearchResult[] = []
+      for (const item of await ddgSearch(query, signal)) {
+        try {
+          const url = publicUrl(item.url).href
+          if (!failedHosts.has(hostOf(url))) ddgCandidates.push({ title: item.title, url, snippet: item.snippet })
+        } catch { /* ignore invalid URLs */ }
+      }
+      return [...ddgCandidates, ...candidates]
+    }
+    return candidates
+  }
 
   async function requestSearch(query: string, signal: AbortSignal, timeRange?: string): Promise<unknown> {
     const combined = AbortSignal.any([signal, AbortSignal.timeout(searchTimeoutMs)])
