@@ -356,6 +356,43 @@ test('抓取检查 robots，返回正文，拒绝超出次数', async () => {
   await assert.rejects(fetchPage.execute({ url: `${pageUrl}?page=6` }, context()), /上限 5/)
 })
 
+test('逻辑读取诊断区分扣额、物理正文请求、传输提取和有效正文', async () => {
+  const diagnostics: import('../src/web/usage.ts').WebReadDiagnostic[] = []
+  const [, fetchPage] = createWebTools({
+    apiKey: 'fixture-key', readPage: fixturePage,
+    onDiagnostic: diagnostic => diagnostics.push(diagnostic),
+  })
+  const output = await fetchPage.execute({ url: pageUrl }, context())
+  assert.equal(diagnostics.length, 1)
+  assert.deepEqual(diagnostics[0], {
+    outcome: 'success', charged: true, transportSuccess: true, extractionSuccess: true, usable: true,
+    physicalRequests: 1, retries: 0, redirects: 0, cacheShortCircuits: 0,
+    fallbackAttempts: 0, fallbackSuccess: 0, durationMs: diagnostics[0].durationMs,
+    returnedChars: output.length, lastStage: 'complete',
+    stageDurationsMs: { extract: diagnostics[0].stageDurationsMs?.extract },
+  })
+  assert.equal(typeof diagnostics[0].durationMs, 'number')
+  assert.equal(typeof diagnostics[0].stageDurationsMs?.extract, 'number')
+})
+
+test('读取超时诊断保留 HTTP 最后阶段，不误报为外层取消', async () => {
+  const diagnostics: import('../src/web/usage.ts').WebReadDiagnostic[] = []
+  const [, slow] = createWebTools({
+    apiKey: 'fixture-key', readTimeoutMs: 20,
+    onDiagnostic: diagnostic => diagnostics.push(diagnostic),
+    readPage: (url, signal, _allowFakeIp, observer) => {
+      if (url.endsWith('/robots.txt')) return Promise.resolve({ url, status: 404, contentType: '', text: '' })
+      observer?.({ stage: 'download', phase: 'start' })
+      return new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    },
+  })
+  await assert.rejects(slow.execute({ url: pageUrl }, context()), errorCode('read_timeout'))
+  assert.equal(diagnostics.length, 1)
+  assert.equal(diagnostics[0].outcome, 'timeout')
+  assert.equal(diagnostics[0].code, 'read_timeout')
+  assert.equal(diagnostics[0].lastStage, 'download')
+})
+
 test('正文连接瞬断时重试一次，成功且不额外消耗读取次数', async () => {
   let pageCalls = 0
   const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
@@ -458,6 +495,17 @@ test('robots 跳转超过三次时视为无法确认', async () => {
   await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), errorCode('site_rules_unavailable'))
 })
 
+test('robots 压缩数据不可解码时停止，不把规则视为空或继续读正文', async () => {
+  let pageCalls = 0
+  const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
+    if (url.endsWith('/robots.txt')) throw new ToolExecutionError('decompression_failed', 'robots 压缩数据损坏')
+    pageCalls++
+    return { url, status: 200, contentType: 'text/html', text: '<main>不应读取</main>' }
+  } })
+  await assert.rejects(fetchPage.execute({ url: pageUrl }, context()), errorCode('decompression_failed'))
+  assert.equal(pageCalls, 0)
+})
+
 test('robots 返回 4xx 时按 RFC 视为无规则，放行', async () => {
   const [, fetchPage] = createWebTools({ apiKey: 'fixture-key', readPage: async (url) => {
     if (url.endsWith('/robots.txt')) return { url, status: 403, contentType: 'text/html', text: 'forbidden' }
@@ -469,7 +517,7 @@ test('robots 返回 4xx 时按 RFC 视为无规则，放行', async () => {
 
 test('读取失败按 HTTP、正文类型和 PDF 工具分型', async () => {
   const cases = [
-    { page: { status: 403, contentType: 'text/html', text: 'denied' }, code: 'http_error' },
+    { page: { status: 403, contentType: 'text/html', text: 'denied' }, code: 'access_required' },
     { page: { status: 200, contentType: 'image/png', text: '' }, code: 'unsupported_content_type' },
     { page: { status: 200, contentType: 'text/html', text: '<script>nothing()</script>' }, code: 'no_static_text' },
   ]

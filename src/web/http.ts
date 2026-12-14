@@ -4,6 +4,7 @@ import { request as httpRequest, type RequestOptions } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { BlockList, isIP } from 'node:net'
 import { ToolExecutionError } from '../core/tools/execution-error.ts'
+import { decodeTextBody, decompressBody } from './decode.ts'
 
 const blocked = new BlockList()
 for (const [ip, bits] of [
@@ -77,6 +78,25 @@ export interface ImageResponse {
   bytes: Buffer
 }
 
+export type HttpReadStage = 'dns' | 'connect' | 'tls' | 'response' | 'download' | 'decompress' | 'decode' | 'complete'
+export interface HttpReadEvent {
+  stage: HttpReadStage
+  phase: 'start' | 'end'
+  durationMs?: number
+}
+export type HttpReadObserver = (event: HttpReadEvent) => void
+
+function observeStage(observer: HttpReadObserver | undefined, stage: HttpReadStage): () => void {
+  const started = performance.now()
+  observer?.({ stage, phase: 'start' })
+  let finished = false
+  return () => {
+    if (finished) return
+    finished = true
+    observer?.({ stage, phase: 'end', durationMs: Math.max(0, performance.now() - started) })
+  }
+}
+
 async function resolvePublicHost(hostname: string, signal: AbortSignal, allowFakeIp: boolean, allowLoopback: boolean) {
   // 本地演示/测试放行回环时直接固定地址，不做公网 DNS 校验。
   if (allowLoopback && (hostname === '127.0.0.1' || hostname === '::1' || hostname === 'localhost' || hostname.endsWith('.localhost'))) {
@@ -100,11 +120,18 @@ async function resolvePublicHost(hostname: string, signal: AbortSignal, allowFak
   return addresses.find(item => item.family === 4) ?? addresses[0]
 }
 
-export async function readPublicPage(value: string, signal: AbortSignal, allowFakeIp = allowsFakeIp()): Promise<PageResponse> {
+export async function readPublicPage(
+  value: string, signal: AbortSignal, allowFakeIp = allowsFakeIp(), observer?: HttpReadObserver,
+): Promise<PageResponse> {
+  const totalStarted = performance.now()
   const url = publicUrl(value, allowFakeIp)
   signal.throwIfAborted()
   const hostname = url.hostname.replace(/^\[|\]$/g, '')
-  const address = await resolvePublicHost(hostname, signal, allowFakeIp, process.env.DSH_ALLOW_LOOPBACK === '1')
+  const dnsDone = observeStage(observer, 'dns')
+  let address: { address: string; family: number }
+  try {
+    address = await resolvePublicHost(hostname, signal, allowFakeIp, process.env.DSH_ALLOW_LOOPBACK === '1')
+  } finally { dnsDone() }
   const response = await new Promise<PageResponse & { location?: string }>((resolve, reject) => {
     // Pin the validated address so a second DNS lookup cannot redirect the connection to an internal host.
     const requestOptions = {
@@ -114,7 +141,11 @@ export async function readPublicPage(value: string, signal: AbortSignal, allowFa
       lookup: (_host, _options, callback) => callback(null, address.address, address.family),
       headers: { 'User-Agent': 'dsh-web-agent/1.0', Accept: 'text/html,text/plain,application/xhtml+xml,application/pdf', 'Accept-Encoding': 'identity' },
     } satisfies RequestOptions & { autoSelectFamily: false }
+    const connectDone = observeStage(observer, 'connect')
     const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, requestOptions, (incoming) => {
+      responseDone()
+      const downloadDone = observeStage(observer, 'download')
+      incoming.once('close', downloadDone)
       const status = incoming.statusCode ?? 0
       if (status >= 300 && status < 400 && incoming.headers.location) {
         incoming.destroy()
@@ -129,7 +160,7 @@ export async function readPublicPage(value: string, signal: AbortSignal, allowFa
       }
       const chunks: Buffer[] = []
       let size = 0
-      incoming.on('error', reject)
+      incoming.on('error', error => reject(signal.aborted ? signal.reason : error))
       incoming.on('data', (chunk: Buffer) => {
         size += chunk.length
         if (size > maxBytes) {
@@ -139,29 +170,55 @@ export async function readPublicPage(value: string, signal: AbortSignal, allowFa
         chunks.push(chunk)
       })
       incoming.on('end', () => {
-        const contentType = incoming.headers['content-type'] ?? ''
-        const bytes = Buffer.concat(chunks)
-        if (/^application\/pdf\b/i.test(contentType)) {
-          resolve({ url: url.href, status, contentType, text: '', pdf: bytes })
-          return
-        }
-        try {
-          const charset = /charset\s*=\s*["']?([^;\s"']+)/i.exec(contentType)?.[1] ?? 'utf-8'
-          resolve({ url: url.href, status, contentType, text: new TextDecoder(charset).decode(bytes) })
-        } catch { reject(new Error('网页字符编码不受支持')) }
+        void (async () => {
+          downloadDone()
+          const contentType = incoming.headers['content-type'] ?? ''
+          const contentEncoding = incoming.headers['content-encoding'] ?? ''
+          const bytes = Buffer.concat(chunks)
+          const decompressionDone = observeStage(observer, 'decompress')
+          let decoded: Buffer
+          try {
+            decoded = await decompressBody(bytes, contentEncoding, signal, maxBytes)
+          } finally { decompressionDone() }
+          if (/^application\/pdf\b/i.test(contentType)) {
+            resolve({ url: url.href, status, contentType, text: '', pdf: decoded })
+            return
+          }
+          const decodingDone = observeStage(observer, 'decode')
+          try {
+            resolve({ url: url.href, status, contentType, text: decodeTextBody(decoded, contentType).text })
+          } finally { decodingDone() }
+        })().catch(reject)
       })
     })
-    request.on('error', reject)
+    request.on('socket', (socket) => {
+      const connected = () => {
+        connectDone()
+        if (url.protocol !== 'https:') return
+        const tlsDone = observeStage(observer, 'tls')
+        socket.once('secureConnect', tlsDone)
+      }
+      if (socket.connecting) socket.once('connect', connected)
+      else if (url.protocol !== 'https:') connectDone()
+      // agent:false  normally creates a new socket. An already-connected HTTPS socket has no
+      // remaining TCP/TLS interval to measure, so its timing stays absent rather than fake zero.
+    })
+    request.on('error', error => reject(signal.aborted ? signal.reason : error))
+    const responseDone = observeStage(observer, 'response')
     request.end()
   })
-  if (!response.location) return response
+  const complete = <T extends PageResponse>(page: T): T => {
+    observer?.({ stage: 'complete', phase: 'end', durationMs: Math.max(0, performance.now() - totalStarted) })
+    return page
+  }
+  if (!response.location) return complete(response)
   // Return the target without visiting it; web_fetch must check its robots policy first.
   let target: URL
   try { target = publicUrl(new URL(response.location, url).href, allowFakeIp) }
   catch (error) {
     throw new ToolExecutionError('redirect_blocked', `跳转目标${error instanceof Error ? error.message : '无效'}`)
   }
-  return { ...response, url: target.href }
+  return complete({ ...response, url: target.href })
 }
 
 /** 下载公开图片字节：DNS 固定 + 仅 jpeg/png/webp/gif + 大小限制 + 至多 3 跳跟随。 */

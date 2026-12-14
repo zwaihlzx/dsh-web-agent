@@ -1,3 +1,6 @@
+import type { UsageSummary } from '../core/llm/usage.ts'
+import type { WebToolUsage } from '../web/usage.ts'
+
 export interface RawPage {
   url: string
   title: string
@@ -108,4 +111,6 @@ export interface ResearchRun {
   searchQueries: string[]
   fetches: { url: string; ok: boolean; code?: string; reason?: string }[]
   imageCalls?: number
+  usage?: UsageSummary
+  webUsage?: WebToolUsage
 }

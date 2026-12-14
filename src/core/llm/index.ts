@@ -1,4 +1,5 @@
-import type { JsonSchema, Llm, Message, ModelReply, ToolCall } from '../types.ts'
+import type { CompletionTrace, JsonSchema, Llm, Message, ModelReply, ModelUsage, ToolCall } from '../types.ts'
+import { countMessageChars, currentUsageCollector } from './usage.ts'
 
 export interface OpenAICompatibleOptions {
   apiKey: string
@@ -6,6 +7,8 @@ export interface OpenAICompatibleOptions {
   model?: string | null
   timeoutMs?: number
   maxTokens?: number
+  /** 仅对流式请求生效：显式开启 stream_options.include_usage。网关/模型不支持时会改变请求，默认关闭。 */
+  streamUsage?: boolean
 }
 
 type WireMessage = Record<string, unknown>
@@ -25,6 +28,7 @@ export class OpenAICompatibleLlm implements Llm {
   private readonly model: string | undefined
   private readonly timeoutMs: number
   private readonly maxTokens: number
+  private readonly streamUsage: boolean
 
   constructor(options: OpenAICompatibleOptions) {
     this.apiKey = options.apiKey
@@ -32,6 +36,7 @@ export class OpenAICompatibleLlm implements Llm {
     this.model = options.model === undefined ? 'deepseek-chat' : options.model ?? undefined
     this.timeoutMs = options.timeoutMs ?? 60_000
     this.maxTokens = options.maxTokens ?? 2500
+    this.streamUsage = options.streamUsage ?? false
   }
 
   async complete(input: {
@@ -39,24 +44,47 @@ export class OpenAICompatibleLlm implements Llm {
     tools: { name: string; description: string; parameters: JsonSchema }[]
     signal: AbortSignal
     onDelta?: (text: string) => void
+    trace?: CompletionTrace
   }): Promise<ModelReply> {
     // Each attempt gets its own request timeout; the caller's signal remains the overall cancel/deadline.
     const streaming = input.onDelta !== undefined
+    const collector = currentUsageCollector()
+    const seq = collector ? collector.nextSeq() : undefined
+    const counts = countMessageChars(input.messages)
+    const toolSpecChars = JSON.stringify(input.tools).length
+    let attempts = 0
+    let succeeded = false
+    let usage: ModelUsage | undefined
     let emitted = false
     const onDelta = input.onDelta
       ? (text: string) => { emitted = true; input.onDelta!(text) }
       : undefined
 
-    for (let attempt = 1; ; attempt++) {
-      const attemptTimeout = AbortSignal.timeout(this.timeoutMs)
-      const signal = AbortSignal.any([input.signal, attemptTimeout])
-      try {
-        return await this.request(input.messages, input.tools, signal, streaming, onDelta)
-      } catch (error) {
-        if (input.signal.aborted) throw error
-        const retryable = attemptTimeout.aborted || isTransientLlmError(error)
-        if (attempt >= 2 || emitted || !retryable) throw error
-        await abortableDelay(1_000, input.signal)
+    try {
+      for (let attempt = 1; ; attempt++) {
+        attempts++
+        const attemptTimeout = AbortSignal.timeout(this.timeoutMs)
+        const signal = AbortSignal.any([input.signal, attemptTimeout])
+        try {
+          const reply = await this.request(input.messages, input.tools, signal, streaming, onDelta)
+          succeeded = true
+          usage = reply.usage
+          return reply
+        } catch (error) {
+          if (input.signal.aborted) throw error
+          const retryable = attemptTimeout.aborted || isTransientLlmError(error)
+          if (attempt >= 2 || emitted || !retryable) throw error
+          await abortableDelay(1_000, input.signal)
+        }
+      }
+    } finally {
+      if (collector && seq !== undefined) {
+        collector.record({
+          seq, step: input.trace?.step, kind: input.trace?.kind,
+          streaming, attempts, succeeded, usage,
+          chars: { system: counts.system, user: counts.user, assistant: counts.assistant, tool: counts.tool },
+          toolCallArgsChars: counts.toolCallArgs, toolSpecChars, messageCount: counts.messageCount,
+        })
       }
     }
   }
@@ -92,6 +120,7 @@ export class OpenAICompatibleLlm implements Llm {
           } : {}),
           stream: streaming,
           max_tokens: this.maxTokens,
+          ...(streaming && this.streamUsage ? { stream_options: { include_usage: true } } : {}),
         }),
         signal,
       })
@@ -117,6 +146,7 @@ export class OpenAICompatibleLlm implements Llm {
     const deltas: string[] = []
     let finishReason: string | undefined
     let sawDone = false
+    let usageRaw: unknown
     let streamedToolCalls: StreamedToolCall[] = []
     let pending = ''
     try {
@@ -136,6 +166,8 @@ export class OpenAICompatibleLlm implements Llm {
           if (line.trim() === 'data: [DONE]') sawDone = true
           const parsed = parseSseLine(line)
           if (!parsed) continue
+          // usage 可能出现在 choices 为空的独立数据块中（stream_options.include_usage）。
+          if (parsed.usage !== undefined) usageRaw = parsed.usage
           if (parsed.choices?.[0]?.finish_reason) finishReason = parsed.choices[0].finish_reason
           const delta = parsed.choices?.[0]?.delta
           if (!delta) continue
@@ -157,10 +189,12 @@ export class OpenAICompatibleLlm implements Llm {
       throw new Error('模型流式响应中断，没有可靠结束标记')
     }
     const toolCalls = finishStreamedToolCalls(streamedToolCalls)
+    const usage = readUsage(usageRaw)
     return {
       content: deltas.join(''),
       ...(toolCalls.length ? { toolCalls } : {}),
       ...(finishReason ? { finishReason } : {}),
+      ...(usage ? { usage } : {}),
     }
   }
 
@@ -175,10 +209,12 @@ export class OpenAICompatibleLlm implements Llm {
       throw new Error('LLM 响应缺少 choices[0].message 或其字段无效')
     }
     const toolCalls = ((message.tool_calls as WireToolCall[] | null | undefined) ?? []).map(parseToolCall)
+    const usage = readUsage((data as { usage?: unknown }).usage)
     return {
       content: (message.content as string | null | undefined) ?? '',
       ...(toolCalls.length ? { toolCalls } : {}),
       ...(typeof choice.finish_reason === 'string' ? { finishReason: choice.finish_reason } : {}),
+      ...(usage ? { usage } : {}),
     }
   }
 }
@@ -227,6 +263,7 @@ interface WireToolCall {  id: string
 
 interface SseChunk {
   choices?: { finish_reason?: string | null; delta?: { content?: unknown; tool_calls?: unknown } }[]
+  usage?: unknown
 }
 
 function parseSseLine(line: string): SseChunk | undefined {
@@ -305,4 +342,34 @@ function parseToolArguments(id: string, name: string, raw: string): ToolCall {
     throw new InvalidToolArgumentsError(name, '工具参数必须是对象')
   }
   return { id, name, arguments: args as Record<string, unknown> }
+}
+
+/** 归一化 OpenAI 兼容 usage 字段：缺失或非法字段一律不填，绝不默认为 0；全部无效时返回 undefined。 */
+function readUsage(raw: unknown): ModelUsage | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const value = raw as Record<string, unknown>
+  const promptTokens = nonNegativeInt(value.prompt_tokens)
+  const completionTokens = nonNegativeInt(value.completion_tokens)
+  const totalTokens = nonNegativeInt(value.total_tokens)
+  const cachedPromptTokens = nonNegativeInt(asRecord(value.prompt_tokens_details)?.cached_tokens)
+  const reasoningTokens = nonNegativeInt(asRecord(value.completion_tokens_details)?.reasoning_tokens)
+  if (promptTokens === undefined && completionTokens === undefined && totalTokens === undefined
+    && cachedPromptTokens === undefined && reasoningTokens === undefined) {
+    return undefined
+  }
+  const usage: ModelUsage = {}
+  if (promptTokens !== undefined) usage.promptTokens = promptTokens
+  if (completionTokens !== undefined) usage.completionTokens = completionTokens
+  if (totalTokens !== undefined) usage.totalTokens = totalTokens
+  if (cachedPromptTokens !== undefined) usage.cachedPromptTokens = cachedPromptTokens
+  if (reasoningTokens !== undefined) usage.reasoningTokens = reasoningTokens
+  return usage
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }

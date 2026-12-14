@@ -1,9 +1,10 @@
-import { Agent, type Llm } from '../core/index.ts'
+import { Agent, UsageCollector, withUsageCollector, type Llm } from '../core/index.ts'
 import { collectToolTraces } from '../core/session/trace.ts'
 import { webPlugin, type WebPluginOptions } from '../web/plugin.ts'
 import { extractPageImages, createImageSource, type ImageSource } from '../web/images.ts'
 import { publicUrl } from '../web/http.ts'
 import { webLimits } from '../web/tools.ts'
+import { summarizeWebToolUsage, type WebReadDiagnostic } from '../web/usage.ts'
 import { assertResearchId, createLedger } from './ledger.ts'
 import { writeRunReport } from './report.ts'
 import { snapshotFromRaw } from './snapshot.ts'
@@ -112,6 +113,8 @@ export async function runResearch(input: ResearchTask, options: {
     (task.sourceUrl ? ' 优先读取指定来源 ' + task.sourceUrl + '。' : '') +
     ' 无法读取或只有摘要时，用 basis=deficient 提交并在 reasoning 说明原因；最终回答同样注明证据不足。'
   let agent: Agent | undefined
+  const collector = new UsageCollector()
+  const readDiagnostics: WebReadDiagnostic[] = []
   try {
     const researchTools = visual
       ? [
@@ -140,6 +143,7 @@ export async function runResearch(input: ResearchTask, options: {
         limits: { search: searchLimit, read: readLimit },
         allowHosts: task.siteAllowlist,
         hasImageCandidates: visual ? (html, url) => extractPageImages(html, url, options.allowImageHosts ?? []).length > 0 : undefined,
+        onDiagnostic: diagnostic => readDiagnostics.push(diagnostic),
         onRead(raw) {
           const latest = [...snapshots.values()].findLast(s => s.url === raw.url)
           const incoming = snapshotFromRaw(raw, 's' + (snapshots.size + 1),
@@ -178,12 +182,17 @@ export async function runResearch(input: ResearchTask, options: {
       retryToolArgumentsFor: 'submit_claim',
       requireAnswer: true,
     })
-    const answer = await agent.run(task.question, options.signal)
+    const runner = agent
+    const answer = await withUsageCollector(collector, () => runner.run(task.question, options.signal))
     if (storageError) throw storageError
     collectResearchTrace(run, agent)
     await ledger.saveClaims(task.id, run.id, claims)
     await ledger.saveAnswer(task.id, run.id, answer)
-    const done = { ...run, status: 'done' as const, finishedAt: new Date().toISOString() }
+    const done = {
+      ...run, status: 'done' as const, finishedAt: new Date().toISOString(),
+      usage: collector.summary(),
+      webUsage: summarizeWebToolUsage(agent.session.snapshot(), [...snapshots.values()], readDiagnostics),
+    }
     await writeRunReport(ledger, done)
     await ledger.saveRun(done)
     return done
@@ -191,7 +200,11 @@ export async function runResearch(input: ResearchTask, options: {
     if (agent) collectResearchTrace(run, agent)
     const message = error instanceof Error ? error.message : String(error)
     await ledger.saveClaims(task.id, run.id, claims)
-    await ledger.saveRun({ ...run, status: 'failed', error: message, finishedAt: new Date().toISOString() })
+    await ledger.saveRun({
+      ...run, status: 'failed', error: message, finishedAt: new Date().toISOString(),
+      usage: collector.summary(),
+      ...(agent ? { webUsage: summarizeWebToolUsage(agent.session.snapshot(), [...snapshots.values()], readDiagnostics) } : {}),
+    })
     throw new Error('研究运行 ' + run.id + ' 失败：' + message, { cause: error })
   } finally {
     agent?.dispose()

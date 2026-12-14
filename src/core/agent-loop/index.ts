@@ -55,7 +55,7 @@ export async function runAgentTurn(
       }
       let reply
       try {
-        reply = await llm.complete({ messages, tools: lastStep ? [] : [...tools.values()], signal, onDelta: emit })
+        reply = await llm.complete({ messages, tools: lastStep ? [] : [...tools.values()], signal, onDelta: emit, trace: { step } })
       } catch (error) {
         // The final step only answers, so a correction needs a tool-enabled step.
         if (!(error instanceof InvalidToolArgumentsError) || error.toolName !== options.retryToolArgumentsFor ||
@@ -97,6 +97,7 @@ export async function runAgentTurn(
             tools: [],
             signal,
             onDelta: emit,
+            trace: { step, kind: 'answer_retry' },
           })
           answer = stripToolMarkup(retry.content ?? '')
           truncated = retry.finishReason === 'length'

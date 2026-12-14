@@ -1,14 +1,16 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto'
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseEnv } from 'node:util'
 import { benchModelSteps, createBenchReview } from './bench-review.ts'
 import { terminalText, withTruncationNotice } from './cli.ts'
-import { Agent, OpenAICompatibleLlm } from './core/index.ts'
+import { Agent, OpenAICompatibleLlm, UsageCollector, withUsageCollector } from './core/index.ts'
 import type { SessionEvent } from './core/types.ts'
 import { formatAnswerEvidence, inspectAnswerEvidence } from './local-session-view.ts'
 import { webPlugin } from './web/plugin.ts'
+import { summarizeWebToolUsage, type WebReadDiagnostic } from './web/usage.ts'
 
 async function loadRunnerConfig(): Promise<{ tavily: string; serper?: string }> {
   const config = await readFile(new URL('../.env', import.meta.url), 'utf8').catch((error: NodeJS.ErrnoException) => {
@@ -82,6 +84,7 @@ async function main() {
   hide(tavily)
   hide(serper ?? '')
   const attempts = { search: 0, read: 0 }
+  const readDiagnostics: WebReadDiagnostic[] = []
   const start = performance.now()
   const timeoutMs = 120_000
   const signal = AbortSignal.timeout(timeoutMs)
@@ -91,15 +94,19 @@ async function main() {
   )
   const agent = new Agent({
     llm: model,
-    plugins: [webPlugin({ apiKey: tavily, serperApiKey: serper, onAttempt: (kind) => { attempts[kind]++ }, dedupeUnavailable: true })],
+    plugins: [webPlugin({
+      apiKey: tavily, serperApiKey: serper, onAttempt: (kind) => { attempts[kind]++ }, dedupeUnavailable: true,
+      onDiagnostic: diagnostic => readDiagnostics.push(diagnostic),
+    })],
     maxSteps: benchModelSteps,
     requireAnswer: true,
   })
+  const collector = new UsageCollector()
   let answered = false
   let answerBytes = 0
   let traceBytes = 0
   try {
-    const raw = await agent.run(prompt, signal)
+    const raw = await withUsageCollector(collector, () => agent.run(prompt, signal))
     const events = agent.session.snapshot()
     const result = inspectAnswerEvidence(raw, events)
     const answer = redact(terminalText([withTruncationNotice(result.answer, agent.session), formatAnswerEvidence(result.evidence)]
@@ -110,7 +117,7 @@ async function main() {
     if (answerBytes > 1024 ** 2 || traceBytes + 2 > 4 * 1024 ** 2) {
       throw new Error('答案或轨迹超过 Runner 的大小限制')
     }
-    const trace = resolve('dsh-bench-trace.jsonl')
+    const trace = resolve(`dsh-bench-trace-${randomUUID()}.jsonl`)
     await writeFile(trace, traceData, { mode: 0o600, flag: 'wx' })
     // 默认落盘一份脱敏 trace 副本到项目内，供本地分析（不依赖 Runner 是否清理临时目录）。
     const traceCopy = fileURLToPath(new URL(`../evals/results/latest-trace-${Date.now()}.jsonl`, import.meta.url))
@@ -140,6 +147,8 @@ async function main() {
       answerBytes,
       traceBytes,
       truncated: end?.type === 'turn/end' && end.truncated === true,
+      modelTokens: collector.summary(),
+      webUsage: summarizeWebToolUsage(events, undefined, readDiagnostics),
     })
     agent.dispose()
     console.error(`[dsh-bench] ${diagnostic}`)

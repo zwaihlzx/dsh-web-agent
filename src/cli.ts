@@ -52,6 +52,7 @@ export function loadCliConfig() {
       model: process.env.DEEPSEEK_MODEL!.trim(),
       baseUrl: baseUrl.href,
       timeoutMs: 30_000,
+      streamUsage: process.env.DSH_STREAM_USAGE === '1',
     }),
     webOptions: {
       apiKey: process.env.TAVILY_API_KEY!.trim(),

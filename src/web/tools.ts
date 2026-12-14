@@ -2,9 +2,11 @@ import type { AgentTool } from '../core/types.ts'
 import type { RawPage } from '../research/types.ts'
 import { ToolExecutionError } from '../core/tools/execution-error.ts'
 import { extractPage, pagePreview, robotsAllows, type ReadEvidence } from './content.ts'
+import { assessContentQuality } from './content-quality.ts'
 import { extractPdf } from './pdf.ts'
-import { publicUrl, readJsonResponse, readPublicPage, readTextResponse, type PageResponse } from './http.ts'
+import { publicUrl, readJsonResponse, readPublicPage, readTextResponse, type HttpReadEvent, type PageResponse } from './http.ts'
 import { dedupeResults, duckDuckGoSearch, hostOf, searchCandidateHint, serperSearch, type SearchResult } from './search-results.ts'
+import type { WebReadDiagnostic } from './usage.ts'
 
 export const webLimits = { search: 4, read: 5 } as const
 const maxRedirects = 3
@@ -25,6 +27,7 @@ export function createWebTools(options: {
   onAttempt?: (kind: keyof typeof webLimits) => void
   hasImageCandidates?: (html: string, url: string) => boolean
   onRead?: (raw: RawPage) => void | EvidenceRead | Promise<void | EvidenceRead>
+  onDiagnostic?: (diagnostic: WebReadDiagnostic) => void
   limits?: { search: number; read: number }
   allowHosts?: string[]
   renderer?: { allowHosts: string[]; fetch?: typeof fetch; timeoutMs?: number }
@@ -46,6 +49,8 @@ export function createWebTools(options: {
   const disallowedUrls = new Map<string, number>()
   // 参赛入口专用：本题内重复的 robots 无法确认地址短路，避免反复浪费预算（无 TTL、不按域名、不当作明确禁止）。
   const unavailableUrls = new Set<string>()
+  // 任务内、具体 URL 的确定性失败复用；不封域，也不缓存超时和瞬时连接错误。
+  const failedUrls = new Map<string, { code: string; message: string }>()
   // 记录读取失败的站点，用于「候选都失败时换源重搜」。
   const failedHosts = new Set<string>()
   const robotsTimeout = Math.min(5_000, readTimeout)
@@ -91,36 +96,70 @@ export function createWebTools(options: {
     description: `读取公开静态网页或 PDF 前八页的可选文字。返回最终来源 URL、标题、正文、截断标记，以及 HTML 中少量带文字的同站链接。同一次读取最多跟随 ${maxRedirects} 次跳转，只计一次。每轮最多读取 ${limits.read} 次，不执行网页脚本。`,
     parameters: { type: 'object', properties: { url: { type: 'string', description: '完整 http/https 公网网页地址' } }, required: ['url'], additionalProperties: false },
     async execute(args, context) {
-      const url = publicUrl(args.url)
-      assertHostAllowed(url, options.allowHosts)
-      context.signal.throwIfAborted()
-      const disallowedAt = disallowedUrls.get(url.href)
-      if (disallowedAt !== undefined && Date.now() - disallowedAt < robotsCacheTtlMs) {
-        throw new ToolExecutionError('site_blocked', 'robots.txt 已明确禁止该地址，本次不再重复读取')
+      const started = performance.now()
+      const diagnostic: WebReadDiagnostic = {
+        outcome: 'failed', charged: false, transportSuccess: false, extractionSuccess: false, usable: false,
+        physicalRequests: 0, retries: 0, redirects: 0, cacheShortCircuits: 0,
+        fallbackAttempts: 0, fallbackSuccess: 0, durationMs: 0, returnedChars: 0, lastStage: 'request',
       }
-      if (options.dedupeUnavailable && unavailableUrls.has(url.href)) {
-        throw new ToolExecutionError('site_rules_unavailable', '刚才无法确认该地址的 robots 规则，建议换用其他来源，本次不再重复读取')
-      }
-      if (pages >= limits.read) throw new ToolExecutionError('read_limit', `网页读取次数已达上限 ${limits.read}`)
-      pages++
-      options.onAttempt?.('read')
-      const timeout = AbortSignal.timeout(readTimeout)
-      const signal = AbortSignal.any([context.signal, timeout])
+      let url: URL | undefined
+      let timeout: AbortSignal | undefined
       try {
-        return await readSource(url, signal)
+        url = publicUrl(args.url)
+        assertHostAllowed(url, options.allowHosts)
+        context.signal.throwIfAborted()
+        const disallowedAt = disallowedUrls.get(url.href)
+        if (disallowedAt !== undefined && Date.now() - disallowedAt < robotsCacheTtlMs) {
+          diagnostic.cacheShortCircuits++
+          throw new ToolExecutionError('site_blocked', 'robots.txt 已明确禁止该地址，本次不再重复读取')
+        }
+        if (options.dedupeUnavailable && unavailableUrls.has(url.href)) {
+          diagnostic.cacheShortCircuits++
+          throw new ToolExecutionError('site_rules_unavailable', '刚才无法确认该地址的 robots 规则，建议换用其他来源，本次不再重复读取')
+        }
+        const previousFailure = failedUrls.get(url.href)
+        if (previousFailure) {
+          diagnostic.cacheShortCircuits++
+          throw new ToolExecutionError(previousFailure.code, `${previousFailure.message}；本次不再重复读取`)
+        }
+        if (pages >= limits.read) throw new ToolExecutionError('read_limit', `网页读取次数已达上限 ${limits.read}`)
+        pages++
+        diagnostic.charged = true
+        options.onAttempt?.('read')
+        timeout = AbortSignal.timeout(readTimeout)
+        const signal = AbortSignal.any([context.signal, timeout])
+        const output = await readSource(url, signal, diagnostic)
+        diagnostic.outcome = 'success'
+        diagnostic.returnedChars = output.length
+        diagnostic.lastStage = 'complete'
+        return output
       } catch (error) {
-        if (timeout.aborted && !context.signal.aborted) {
+        if (timeout?.aborted && !context.signal.aborted) {
+          diagnostic.outcome = 'timeout'
+          diagnostic.code = 'read_timeout'
           throw new ToolExecutionError('read_timeout', `读取超过 ${readTimeout / 1000} 秒，已停止`)
         }
+        if (error instanceof ToolExecutionError) {
+          diagnostic.code = error.code
+          diagnostic.outcome = blockedReadCodes.has(error.code) ? 'blocked' : rejectedReadCodes.has(error.code) ? 'rejected' : 'failed'
+          if (qualityReadCodes.has(error.code)) diagnostic.lastStage = 'quality'
+          if (blockedReadCodes.has(error.code) && diagnostic.lastStage === 'request') diagnostic.lastStage = 'robots'
+        }
+        if (url && diagnostic.charged && error instanceof ToolExecutionError && dedupeReadCodes.has(error.code)) {
+          failedUrls.set(url.href, { code: error.code, message: error.message })
+        }
         // 统一记录原始请求 URL：跳转后失败也记回原始地址，第二次请求原始地址直接短路。
-        if (options.dedupeUnavailable && !signal.aborted && error instanceof ToolExecutionError && error.code === 'site_rules_unavailable') {
+        if (url && options.dedupeUnavailable && !context.signal.aborted && error instanceof ToolExecutionError && error.code === 'site_rules_unavailable') {
           unavailableUrls.add(url.href)
         }
-        if (options.dedupeUnavailable && !signal.aborted && error instanceof ToolExecutionError &&
+        if (url && options.dedupeUnavailable && !context.signal.aborted && error instanceof ToolExecutionError &&
           (error.code === 'site_rules_unavailable' || error.code === 'site_blocked')) {
           failedHosts.add(hostOf(url.href))
         }
         throw error
+      } finally {
+        diagnostic.durationMs = Math.round(performance.now() - started)
+        try { options.onDiagnostic?.(diagnostic) } catch { /* 观测回调不得改变工具结果。 */ }
       }
     },
   }]
@@ -222,9 +261,12 @@ export function createWebTools(options: {
     return await readJsonResponse(response)
   }
 
-  async function renderFallback(target: URL, requestedUrl: string | undefined, signal: AbortSignal): Promise<string | undefined> {
+  async function renderFallback(
+    target: URL, requestedUrl: string | undefined, signal: AbortSignal, diagnostic: WebReadDiagnostic,
+  ): Promise<string | undefined> {
     if (!renderer || renderUsed || !hostInAllowlist(target.hostname, renderer.allowHosts)) return undefined
     renderUsed = true
+    diagnostic.fallbackAttempts++
     const timeout = AbortSignal.timeout(renderer.timeoutMs ?? readTimeout)
     const combined = AbortSignal.any([signal, timeout])
     let raw: RawPage
@@ -245,25 +287,41 @@ export function createWebTools(options: {
       signal.throwIfAborted()
       return undefined
     }
-    return previewContent({ ...raw, requestedUrl }, raw)
+    diagnostic.extractionSuccess = true
+    const output = await previewContent({ ...raw, requestedUrl }, raw, diagnostic)
+    diagnostic.fallbackSuccess++
+    return output
   }
 
-  async function readWithRetry(href: string, signal: AbortSignal): Promise<PageResponse> {
+  async function readWithRetry(href: string, signal: AbortSignal, diagnostic: WebReadDiagnostic, kind: 'robots' | 'page'): Promise<PageResponse> {
+    const observe = (event: HttpReadEvent) => {
+      if (event.phase === 'start') diagnostic.lastStage = event.stage
+      if (event.phase === 'end' && event.durationMs !== undefined) {
+        diagnostic.stageDurationsMs ??= {}
+        diagnostic.stageDurationsMs[event.stage] = (diagnostic.stageDurationsMs[event.stage] ?? 0) + event.durationMs
+      }
+    }
+    const request = () => readPage(href, signal, undefined, observe)
+    if (kind === 'page') diagnostic.physicalRequests++
     try {
-      return await readPage(href, signal)
+      return await request()
     } catch (error) {
       if (!isTransientReadError(error)) throw error
       signal.throwIfAborted()
-      return await readPage(href, signal)
+      if (kind === 'page') {
+        diagnostic.retries++
+        diagnostic.physicalRequests++
+      }
+      return await request()
     }
   }
 
   // Follow robots.txt redirects (RFC 9309 §2.3.1.2), including across hosts, up to the same
   // hop budget as page fetches. Each hop is re-validated by readPublicPage.
-  async function readRobots(target: URL, signal: AbortSignal): Promise<PageResponse> {
+  async function readRobots(target: URL, signal: AbortSignal, diagnostic: WebReadDiagnostic): Promise<PageResponse> {
     let next = new URL('/robots.txt', target)
     for (let hop = 0; ; hop++) {
-      const page = await readWithRetry(next.href, signal)
+      const page = await readWithRetry(next.href, signal, diagnostic, 'robots')
       const redirected = page.status >= 300 && page.status < 400 && page.url !== next.href
       if (!redirected) return page
       if (hop >= maxRedirects) {
@@ -277,7 +335,7 @@ export function createWebTools(options: {
     }
   }
 
-  async function readSource(url: URL, signal: AbortSignal): Promise<string> {
+  async function readSource(url: URL, signal: AbortSignal, diagnostic: WebReadDiagnostic): Promise<string> {
     let target = url
     for (let hop = 0; ; hop++) {
       const prefix = hop ? `跳转目标 ${target.href} ` : ''
@@ -286,7 +344,7 @@ export function createWebTools(options: {
       if (!robots) {
         const robotsSignal = AbortSignal.any([signal, AbortSignal.timeout(robotsTimeout)])
         try {
-          robots = await readRobots(target, robotsSignal)
+          robots = await readRobots(target, robotsSignal, diagnostic)
         } catch (error) {
           if (robotsSignal.aborted && !signal.aborted) {
             throw new ToolExecutionError('site_rules_unavailable', `${prefix}robots.txt 请求超时，无法确认访问规则，停止抓取`)
@@ -299,6 +357,8 @@ export function createWebTools(options: {
         // and gets cached; 5xx and network failures stay uncached so a later path retries.
         const definitive = robots.status === 200 || (robots.status >= 400 && robots.status < 500)
         if (definitive) robotsCache.set(target.origin, { at: Date.now(), page: robots })
+      } else {
+        diagnostic.cacheShortCircuits++
       }
       if (robots.status >= 500) {
         throw new ToolExecutionError('site_rules_unavailable', `${prefix}robots.txt 服务器错误（HTTP ${robots.status}），停止抓取`)
@@ -317,14 +377,15 @@ export function createWebTools(options: {
       // robots.status in [400, 500): RFC 9309 §2.3.1.3 — no robots.txt, so the page may be fetched.
       let page: PageResponse
       try {
-        page = await readWithRetry(target.href, signal)
+        page = await readWithRetry(target.href, signal, diagnostic, 'page')
+        diagnostic.transportSuccess = true
       } catch (error) {
         if (hop && error instanceof ToolExecutionError && error.code === 'address_blocked') {
           throw new ToolExecutionError('redirect_blocked', prefix + error.message)
         }
         if (error instanceof ToolExecutionError || signal.aborted) throw error
         if (isConnectionError(error)) {
-          const rendered = await renderFallback(target, target.href === url.href ? undefined : url.href, signal)
+          const rendered = await renderFallback(target, target.href === url.href ? undefined : url.href, signal, diagnostic)
           if (rendered) return rendered
           throw new ToolExecutionError('read_failed',
             `连接失败：${error instanceof Error ? error.message : String(error)}`)
@@ -332,6 +393,7 @@ export function createWebTools(options: {
         throw error
       }
       if (page.status >= 300 && page.status < 400 && page.url !== target.href) {
+        diagnostic.redirects++
         if (hop >= maxRedirects) throw new ToolExecutionError('redirect_limit', `跳转超过 ${maxRedirects} 次，已停止：${page.url}`)
         try {
           target = publicUrl(page.url)
@@ -341,51 +403,78 @@ export function createWebTools(options: {
         assertHostAllowed(target, options.allowHosts)
         continue
       }
-      return readContent(page, page.url === url.href ? {} : { requestedUrl: url.href }, signal)
+      return readContent(page, page.url === url.href ? {} : { requestedUrl: url.href }, signal, diagnostic)
     }
   }
 
-  async function readContent(page: PageResponse, requested: { requestedUrl?: string }, signal: AbortSignal): Promise<string> {
+  async function readContent(
+    page: PageResponse, requested: { requestedUrl?: string }, signal: AbortSignal, diagnostic: WebReadDiagnostic,
+  ): Promise<string> {
     if (page.status < 200 || page.status >= 300) {
-      const code = [404, 410].includes(page.status) ? 'source_not_found' : 'http_error'
+      const code = [401, 403].includes(page.status) ? 'access_required'
+        : [404, 410].includes(page.status) ? 'source_not_found' : 'http_error'
       throw new ToolExecutionError(code, `网页请求失败：HTTP ${page.status}`)
     }
     if (page.pdf) {
-      const extractedPages = await (options.readPdf ?? extractPdf)(page.pdf, signal).catch((error: unknown) => {
-        signal.throwIfAborted()
-        const message = error instanceof Error ? error.message : String(error)
-        if (/pdftotext|poppler|ENOENT/i.test(message) || (error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-          throw new ToolExecutionError('pdf_tool_missing',
-            '缺少 pdftotext（Poppler），无法提取 PDF 文字。请安装 Poppler 或换一份文字版资料。')
-        }
-        throw new ToolExecutionError('pdf_extract_failed', message)
-      })
+      const extractedPages = await measureExtraction(diagnostic, () =>
+        (options.readPdf ?? extractPdf)(page.pdf!, signal).catch((error: unknown) => {
+          signal.throwIfAborted()
+          const message = error instanceof Error ? error.message : String(error)
+          if (/pdftotext|poppler|ENOENT/i.test(message) || (error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            throw new ToolExecutionError('pdf_tool_missing',
+              '缺少 pdftotext（Poppler），无法提取 PDF 文字。请安装 Poppler 或换一份文字版资料。')
+          }
+          throw new ToolExecutionError('pdf_extract_failed', message)
+        }))
       if (!extractedPages.length) throw new ToolExecutionError('pdf_no_text', 'PDF 无可提取文字，可能是扫描版')
+      diagnostic.extractionSuccess = true
       return previewContent(
         { url: page.url, ...requested, title: '', pages: extractedPages },
         { url: page.url, title: '', text: '', pdf: { pages: extractedPages } },
+        diagnostic,
       )
     }
     if (!/^(text\/html|application\/xhtml\+xml|text\/plain)\b/i.test(page.contentType)) {
       throw new ToolExecutionError('unsupported_content_type', '只支持 HTML 或纯文本网页')
     }
-    const content = /^text\/plain\b/i.test(page.contentType) ? { title: '', text: page.text.trim() } : extractPage(page.text, page.url)
-    if (!content.text && !options.hasImageCandidates?.(page.text, page.url)) {
-      const rendered = await renderFallback(publicUrl(page.url), requested.requestedUrl, signal)
+    const content = await measureExtraction(diagnostic, () => /^text\/plain\b/i.test(page.contentType)
+      ? { title: '', text: page.text.trim() } : extractPage(page.text, page.url))
+    diagnostic.extractionSuccess = true
+    const hasImageCandidates = options.hasImageCandidates?.(page.text, page.url) ?? false
+    if (!content.text && !hasImageCandidates) {
+      const rendered = await renderFallback(publicUrl(page.url), requested.requestedUrl, signal, diagnostic)
       if (rendered) return rendered
-      throw new ToolExecutionError('no_static_text', '网页没有可读取的静态正文')
     }
     return previewContent(
       { url: page.url, ...requested, ...content },
       { url: page.url, title: content.title, text: content.text, html: page.text },
+      diagnostic, hasImageCandidates,
     )
   }
 
-  async function previewContent(source: Parameters<typeof pagePreview>[0], raw: RawPage): Promise<string> {
+  async function previewContent(
+    source: Parameters<typeof pagePreview>[0], raw: RawPage, diagnostic: WebReadDiagnostic, allowImageOnly = false,
+  ): Promise<string> {
+    const text = 'pages' in source ? source.pages.map(page => page.text).join('\n\n') : source.text
+    diagnostic.lastStage = 'quality'
+    const quality = assessContentQuality({
+      url: source.url, requestedUrl: source.requestedUrl, title: source.title, text, html: raw.html, allowImageOnly,
+    })
+    if (quality.status !== 'valid') throw new ToolExecutionError(quality.code, quality.reason)
     const evidence = await options.onRead?.(raw)
     const preview = pagePreview(source, evidence ?? undefined)
     await evidence?.savePreview?.(preview.truncated)
+    diagnostic.usable = Boolean(text.trim())
     return preview.json
+  }
+}
+
+async function measureExtraction<T>(diagnostic: WebReadDiagnostic, action: () => T | Promise<T>): Promise<T> {
+  const started = performance.now()
+  diagnostic.lastStage = 'extract'
+  try { return await action() } finally {
+    diagnostic.stageDurationsMs ??= {}
+    diagnostic.stageDurationsMs.extract = (diagnostic.stageDurationsMs.extract ?? 0) + Math.max(0, performance.now() - started)
   }
 }
 
@@ -394,6 +483,10 @@ function hostInAllowlist(host: string, allowHosts: string[]): boolean {
 }
 
 const networkErrorCodes = ['ECONNRESET', 'ECONNABORTED', 'ECONNREFUSED', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH']
+const blockedReadCodes = new Set(['site_blocked', 'site_rules_unavailable', 'address_blocked', 'redirect_blocked', 'host_not_allowed'])
+const qualityReadCodes = new Set(['uncertain', 'garbled_text', 'binary_content', 'no_static_text', 'js_shell', 'access_required', 'redirect_mismatch', 'pdf_no_text'])
+const rejectedReadCodes = new Set([...qualityReadCodes, 'unsupported_encoding', 'decompression_failed', 'page_too_large', 'unsupported_content_type'])
+const dedupeReadCodes = new Set([...rejectedReadCodes, 'source_not_found', 'redirect_limit', 'pdf_tool_missing', 'pdf_extract_failed'])
 
 function assertHostAllowed(url: URL, allowHosts?: string[]): void {
   if (!allowHosts?.length) return

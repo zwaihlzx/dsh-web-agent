@@ -66,7 +66,7 @@ export function createBenchReview(llm: Llm, question: string, attempts: Attempts
         const result = input.messages.findLast(message => message.role === 'tool' && message.toolCallId === call.id)
         if (usableEvidence(result, call.name)) {
           const revised = await optionalRequest({
-            ...input, tools: [], messages: [
+            ...input, tools: [], trace: { ...input.trace, kind: 'bench_revised' }, messages: [
               ...input.messages,
               { role: 'user', content: '现在回答原始问题，不再使用工具。保留初稿有依据的部分；' +
                 '只在新证据直接支持时改动，不把搜索摘要当正文，证据仍不足就说明。' +
@@ -91,7 +91,7 @@ export function createBenchReview(llm: Llm, question: string, attempts: Attempts
           : [{ role: 'system', content: firstReadInstruction }, ...input.messages]
         draftInput = { ...input, messages }
       }
-      const draft = await request(draftInput)
+      const draft = await request({ ...draftInput, trace: { ...draftInput.trace, kind: 'bench_draft' } })
       if (!highRisk || !draft.content || draft.toolCalls?.length || !stripToolMarkup(draft.content).trim()) return draft
       if (draft.finishReason === 'length') {
         stats.review = 'draft_truncated'
@@ -104,7 +104,7 @@ export function createBenchReview(llm: Llm, question: string, attempts: Attempts
         return draft
       }
       const review = await optionalRequest({
-        ...input, tools, messages: [
+        ...input, tools, trace: { ...input.trace, kind: 'bench_review' }, messages: [
           ...input.messages, { role: 'assistant', content: draft.content }, { role: 'user', content: reviewInstruction },
         ],
       })

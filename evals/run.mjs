@@ -10,12 +10,13 @@ import { completionStatus } from './status.mjs'
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolve(here, '..')
 const src = pathToFileURL(join(repo, 'src')).href
-const { Agent, OpenAICompatibleLlm } = await import(`${src}/core/index.ts`)
+const { Agent, OpenAICompatibleLlm, UsageCollector, withUsageCollector } = await import(`${src}/core/index.ts`)
 const { TerminalSession } = await import(`${src}/cli.ts`)
 const { auditAnswerCitations, formatCitationAudit, inspectAnswerEvidence } = await import(`${src}/local-session-view.ts`)
 const { webPlugin } = await import(`${src}/web/plugin.ts`)
 const { webLimits } = await import(`${src}/web/tools.ts`)
 const { crawlPlugin } = await import(`${src}/web/crawl/plugin.ts`)
+const { summarizeWebToolUsage } = await import(`${src}/web/usage.ts`)
 
 const defaults = {
   file: join(here, 'questions.json'),
@@ -232,8 +233,9 @@ for (const [index, { id, question }] of selected.entries()) {
   let error = null
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(new Error(`评测超时 ${options.timeoutMs / 1000} 秒`)), options.timeoutMs)
+  const collector = new UsageCollector()
   try {
-    answer = await agent.run(question, controller.signal)
+    answer = await withUsageCollector(collector, () => agent.run(question, controller.signal))
   } catch (caught) {
     error = caught instanceof Error ? caught.message : String(caught)
   } finally {
@@ -253,6 +255,9 @@ for (const [index, { id, question }] of selected.entries()) {
     timing: Object.fromEntries(Object.entries(timing).map(([key, value]) => [key, Math.round(value)])),
     searches, fetches, answer, rawAnswer, error, citationAudit, citationAuditFinal, citationDowngrades,
     evidence: inspected.evidence, quoteChecks: inspected.quoteChecks, ...completion,
+    usage: collector.summary(),
+    modelCalls: collector.calls(),
+    webUsage: summarizeWebToolUsage(session.snapshot()),
   }
   results.push(entry)
   writeFileSync(options.out, JSON.stringify(results, null, 2) + '\n')

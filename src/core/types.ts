@@ -13,10 +13,25 @@ export interface Message {
   toolCalls?: ToolCall[]
 }
 
+export interface ModelUsage {
+  promptTokens?: number
+  completionTokens?: number
+  totalTokens?: number
+  cachedPromptTokens?: number
+  reasoningTokens?: number
+}
+
+/** 纯观测标注，不进请求体，不改变任何决策与行为。 */
+export interface CompletionTrace {
+  step?: number
+  kind?: string
+}
+
 export interface ModelReply {
   content?: string
   toolCalls?: ToolCall[]
   finishReason?: string
+  usage?: ModelUsage
 }
 
 export interface JsonSchema {
@@ -48,6 +63,7 @@ export interface Llm {
     tools: ToolSpec[]
     signal: AbortSignal
     onDelta?: (text: string) => void
+    trace?: CompletionTrace
   }): Promise<ModelReply>
 }
 

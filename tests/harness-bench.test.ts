@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -44,13 +44,14 @@ test('Runner 从其他目录启动终端入口，执行搜索并提交脱敏的�
     }
   `)
   const diagnosticsPath = join(directory, 'diagnostics.jsonl')
-  const done = spawnSync(executable, ['--baseurl', modelAddress, '--key', modelKey, 'prompt', prompt], {
+  const run = () => spawnSync(executable, ['--baseurl', modelAddress, '--key', modelKey, 'prompt', prompt], {
     cwd: directory, encoding: 'utf8', timeout: 5000,
     env: {
       ...process.env, TAVILY_API_KEY: searchKey, NODE_OPTIONS: `--import=${pathToFileURL(hook).href}`,
       DSH_BENCH_DIAGNOSTICS: diagnosticsPath,
     },
   })
+  const done = run()
   assert.ifError(done.error)
   assert.equal(done.status, 0, done.stderr)
   const diagnostic = await readFile(diagnosticsPath, 'utf8')
@@ -60,6 +61,8 @@ test('Runner 从其他目录启动终端入口，执行搜索并提交脱敏的�
   assert.equal(stats.search, 1)
   assert.equal(stats.read, 0)
   assert.equal(stats.successfulReads, 0)
+  assert.equal(stats.webUsage.readAttempts, 0)
+  assert.equal(stats.webUsage.usableReadRate, null)
   assert.equal(stats.truncated, false)
   assert.equal(stats.review, 'not_needed')
   assert.equal(stats.modelCalls, 2)
@@ -73,7 +76,13 @@ test('Runner 从其他目录启动终端入口，执行搜索并提交脱敏的�
   assert.match(result.answer, /测试答案/)
   assert.ok(result.answer.includes(markerText))
   assert.deepEqual(result.outputs, [])
-  assert.equal(result.trace, join(await realpath(directory), 'dsh-bench-trace.jsonl'))
+  assert.equal(dirname(result.trace), await realpath(directory))
+  assert.match(basename(result.trace), /^dsh-bench-trace-[a-f0-9-]{36}\.jsonl$/)
+  const next = run()
+  assert.equal(next.status, 0, next.stderr)
+  const second = JSON.parse(next.stdout.split('<hb_result>')[1].split('</hb_result>')[0])
+  assert.notEqual(second.trace, result.trace)
+  assert.ok((await readFile(second.trace, 'utf8')).trim())
   const jsonl = await readFile(result.trace, 'utf8')
   for (const sensitive of [modelKey, searchKey, attachment, 'temporary-token']) {
     assert.ok(!done.stdout.includes(sensitive))
